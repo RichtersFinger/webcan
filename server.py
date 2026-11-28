@@ -49,6 +49,10 @@ _HEADER_VALUE_RE = re.compile(r"[^\x00-\x08\x0a-\x1f\x7f]*")
 """Header value: any octet except CR, LF and other control chars (tab ok)."""
 
 
+_MAX_DRAIN = 64 * 1024
+"""Max unread request-body bytes drained to keep a connection alive."""
+
+
 class _ConnectionClosed(Exception):
     """Raised internally when the client closes the connection cleanly."""
 
@@ -285,7 +289,7 @@ class _AppRequestHandler(StreamRequestHandler):
 
     def _handle_one(self) -> bool:
         try:
-            request, keep_alive = self._read_request()
+            request, keep_alive, body_remaining = self._read_request()
         except _ConnectionClosed:
             return False
         except (ConnectionError, TimeoutError):
@@ -300,10 +304,31 @@ class _AppRequestHandler(StreamRequestHandler):
             self._safe_write(error.to_response(), "GET", keep_alive=False)
             return False
         response = self.app.dispatch(request)
+        # Drain unread body before writing so 'Connection:' is truthful.
+        if keep_alive:
+            keep_alive = self._drain_body(body_remaining())
         wrote = self._safe_write(response, request.method, keep_alive)
         return keep_alive and wrote
 
-    def _read_request(self) -> tuple[Request, bool]:
+    def _drain_body(self, remaining: int) -> bool:
+        """Discard `remaining` unread body bytes; False if the connection
+        must close."""
+        if remaining == 0:
+            return True
+        if remaining > _MAX_DRAIN:
+            return False
+        try:
+            while remaining > 0:
+                part = self.rfile.read(min(remaining, 8192))
+                if not part:
+                    return False
+                remaining -= len(part)
+        except OSError:
+            return False
+        return True
+
+    def _read_request(self) -> tuple[Request, bool, Callable[[], int]]:
+        """Returns the request, keep-alive flag, and remaining-body callback."""
         raw = self._read_line(_MAX_REQUEST_LINE)
         if not raw:
             raise _ConnectionClosed
@@ -323,7 +348,9 @@ class _AppRequestHandler(StreamRequestHandler):
         if sum(n.lower() == "host" for n in headers) != 1:
             raise HTTPError(400, "Exactly one Host header required")
         keep_alive = self._keep_alive(headers)
-        content_length, read_body = self._get_read_body(headers)
+        content_length, read_body, body_remaining = self._get_read_body(
+            headers
+        )
 
         if any(
             ord(c) < 0x20 or ord(c) == 0x7F for c in (target + unquote(target))
@@ -339,7 +366,7 @@ class _AppRequestHandler(StreamRequestHandler):
             read_body=read_body,
             content_length=content_length,
         )
-        return request, keep_alive
+        return request, keep_alive, body_remaining
 
     def _read_line(self, limit: int) -> bytes:
         raw = self.rfile.readline(limit + 1)
@@ -381,13 +408,14 @@ class _AppRequestHandler(StreamRequestHandler):
 
     def _get_read_body(
         self, headers: Headers
-    ) -> tuple[int, Callable[[int | None], bytes]]:
-        """Returns tuple of request's Content-Length and read body-callback."""
+    ) -> tuple[int, Callable[[int | None], bytes], Callable[[], int]]:
+        """Returns Content-Length, read-body callback and remaining-bytes
+        callback."""
         if headers.get("Transfer-Encoding"):
             raise HTTPError(501, "Transfer-Encoding is not supported")
         length_header = headers.get("Content-Length")
         if length_header is None:
-            return 0, lambda length: b""
+            return 0, lambda length=None: b"", lambda: 0
         try:
             request_length = int(length_header)
         except ValueError as e:
@@ -399,19 +427,20 @@ class _AppRequestHandler(StreamRequestHandler):
 
         def _read_body(length: int | None = None) -> bytes:
             nonlocal accum_length
-            length_to_read = min(
-                length or request_length, request_length - accum_length
-            )
+            wanted = request_length if length is None else length
+            length_to_read = min(wanted, request_length - accum_length)
             if length_to_read <= 0:
                 return b""
-
-            accum_length += length_to_read
             part = self.rfile.read(length_to_read)
+            accum_length += len(part)
             if len(part) < length_to_read:
                 raise _ConnectionClosed
             return part
 
-        return request_length, _read_body
+        def _remaining() -> int:
+            return request_length - accum_length
+
+        return request_length, _read_body, _remaining
 
     @staticmethod
     def _keep_alive(headers: Headers) -> bool:

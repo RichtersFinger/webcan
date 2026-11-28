@@ -8,7 +8,7 @@ import unittest
 
 from ..handlers import _MAX_CONTENT_LENGTH, Handler
 from ..models import Request, Response
-from ..server import App, _AppRequestHandler, _Server
+from ..server import _MAX_DRAIN, App, _AppRequestHandler, _Server
 
 
 _LOGGER = logging.getLogger("webcan.wire")
@@ -52,6 +52,13 @@ class _Spoof(Handler):
 
     def get(self, request: Request) -> Response:
         return Response.text("ok", headers={"Server": "spoofed", "X-E": "1"})
+
+
+class _Ignore(Handler):
+    path = "/ignore"
+
+    def post(self, request: Request) -> Response:
+        return Response.text("ignored")
 
 
 def _read_chunked_body(sock: socket.socket, buffered: bytes) -> bytes:
@@ -114,7 +121,14 @@ class _WireTestCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         app = App(log=_LOGGER, access_log=_LOGGER, error_log=_LOGGER)
-        for handler in (_Ok(), _Mirror(), _Stream(), _Raw(), _Spoof()):
+        for handler in (
+            _Ok(),
+            _Mirror(),
+            _Stream(),
+            _Raw(),
+            _Spoof(),
+            _Ignore(),
+        ):
             app.register(None, handler)
         handler_cls = type("Bound", (_AppRequestHandler,), {"app": app})
         cls.server = _Server(("127.0.0.1", 0), handler_cls)
@@ -340,6 +354,45 @@ class TestBodyAndSmuggling(_WireTestCase):
         # server drops the connection and does not respond
         with self.assertRaises(TimeoutError):
             self._request(data)
+
+
+class TestUnreadBodyDrain(_WireTestCase):
+    """Unread request bodies must not leak into the next request (keep-alive)."""
+
+    def test_unread_body_is_drained_on_keep_alive(self):
+        """An ignored body is discarded; the next request parses cleanly."""
+        sock = self._open()
+        body = '{"msg": "hi 😀"}'.encode()
+        sock.sendall(
+            b"POST /ignore HTTP/1.1\r\nHost: x\r\n"
+            b"Content-Length: %d\r\n\r\n" % len(body) + body
+        )
+        status1, headers1, body1 = _read_response(sock)
+        sock.sendall(b"GET /ok HTTP/1.1\r\nHost: x\r\n\r\n")
+        status2, _, body2 = _read_response(sock)
+        self.assertEqual((status1, body1), (200, b"ignored"))
+        self.assertEqual(headers1["connection"], "keep-alive")
+        self.assertEqual((status2, body2), (200, b"ok"))
+
+    def test_oversized_unread_body_closes_connection(self):
+        """A remainder above the drain cap closes instead of draining."""
+        _, headers, _ = self._request(
+            b"POST /ignore HTTP/1.1\r\nHost: x\r\n"
+            b"Content-Length: %d\r\n\r\n" % (_MAX_DRAIN + 1)
+        )
+        self.assertEqual(headers["connection"], "close")
+
+    def test_truncated_unread_body_closes_connection(self):
+        """If the drain hits EOF, the response announces close."""
+        sock = self._open()
+        sock.sendall(
+            b"POST /ignore HTTP/1.1\r\nHost: x\r\n"
+            b"Content-Length: 10\r\n\r\nabcde"
+        )
+        sock.shutdown(socket.SHUT_WR)
+        status, headers, _ = _read_response(sock)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["connection"], "close")
 
 
 class TestResponseFraming(_WireTestCase):
