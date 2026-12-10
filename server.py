@@ -284,15 +284,14 @@ class _AppRequestHandler(StreamRequestHandler):
 
     def handle(self) -> None:
         """Serve requests on this connection until close, error or timeout."""
-        while self._handle_one():
+        while self._serve_next_request():
             pass
 
-    def _handle_one(self) -> bool:
+    def _serve_next_request(self) -> bool:
+        """Read, dispatch, and respond to one request; return True to keep alive."""
         try:
-            request, keep_alive, body_remaining = self._read_request()
-        except _ConnectionClosed:
-            return False
-        except (ConnectionError, TimeoutError):
+            request, keep_alive, remaining_body_bytes = self._read_request()
+        except (_ConnectionClosed, ConnectionError, TimeoutError):
             return False
         except HTTPError as error:
             self.app.error_log.warning(
@@ -301,35 +300,22 @@ class _AppRequestHandler(StreamRequestHandler):
                 error.status,
                 error.message,
             )
-            self._safe_write(error.to_response(), "GET", keep_alive=False)
+            self._send_response(error.to_response(), "GET", keep_alive=False)
             return False
+
         response = self.app.dispatch(request)
         # Drain unread body before writing so 'Connection:' is truthful.
         if keep_alive:
-            keep_alive = self._drain_body(body_remaining())
-        wrote = self._safe_write(response, request.method, keep_alive)
-        return keep_alive and wrote
-
-    def _drain_body(self, remaining: int) -> bool:
-        """Discard `remaining` unread body bytes; False if the connection
-        must close."""
-        if remaining == 0:
-            return True
-        if remaining > _MAX_DRAIN:
-            return False
-        try:
-            while remaining > 0:
-                part = self.rfile.read(min(remaining, 8192))
-                if not part:
-                    return False
-                remaining -= len(part)
-        except OSError:
-            return False
-        return True
+            keep_alive = self._discard_unread_body(remaining_body_bytes())
+        sent = self._send_response(response, request.method, keep_alive)
+        return keep_alive and sent
 
     def _read_request(self) -> tuple[Request, bool, Callable[[], int]]:
-        """Returns the request, keep-alive flag, and remaining-body callback."""
-        raw = self._read_line(_MAX_REQUEST_LINE)
+        """Read and validate one HTTP/1.1 request.
+
+        Returns ``(request, keep_alive, remaining_body_bytes)``.
+        """
+        raw = self._read_bounded_line(_MAX_REQUEST_LINE)
         if not raw:
             raise _ConnectionClosed
         line = raw.rstrip(b"\r\n")
@@ -347,9 +333,9 @@ class _AppRequestHandler(StreamRequestHandler):
         headers = self._read_headers()
         if sum(n.lower() == "host" for n in headers) != 1:
             raise HTTPError(400, "Exactly one Host header required")
-        keep_alive = self._keep_alive(headers)
-        content_length, read_body, body_remaining = self._get_read_body(
-            headers
+        keep_alive = "close" not in (headers.get("Connection") or "").lower()
+        content_length, read_body, remaining_body_bytes = (
+            self._build_body_reader(headers)
         )
 
         if any(
@@ -366,18 +352,20 @@ class _AppRequestHandler(StreamRequestHandler):
             read_body=read_body,
             content_length=content_length,
         )
-        return request, keep_alive, body_remaining
+        return request, keep_alive, remaining_body_bytes
 
-    def _read_line(self, limit: int) -> bytes:
-        raw = self.rfile.readline(limit + 1)
-        if len(raw) > limit:
+    def _read_bounded_line(self, max_bytes: int) -> bytes:
+        """Read a line up to `max_bytes`, raising 431 if exceeded."""
+        raw = self.rfile.readline(max_bytes + 1)
+        if len(raw) > max_bytes:
             raise HTTPError(431, "Request line or header too long")
         return raw
 
     def _read_headers(self) -> Headers:
+        """Read and validate request headers until the blank terminator."""
         items: list[tuple[str, str]] = []
         while True:
-            raw = self._read_line(_MAX_HEADER_LINE)
+            raw = self._read_bounded_line(_MAX_HEADER_LINE)
             if not raw:
                 raise HTTPError(400, "Unexpected end of headers")
             line = raw.rstrip(b"\r\n")
@@ -406,11 +394,10 @@ class _AppRequestHandler(StreamRequestHandler):
 
         return Headers(items)
 
-    def _get_read_body(
+    def _build_body_reader(
         self, headers: Headers
     ) -> tuple[int, Callable[[int | None], bytes], Callable[[], int]]:
-        """Returns Content-Length, read-body callback and remaining-bytes
-        callback."""
+        """Validate body headers and return ``(content_length, read_body, remaining_bytes)``."""
         if headers.get("Transfer-Encoding"):
             raise HTTPError(501, "Transfer-Encoding is not supported")
         length_header = headers.get("Content-Length")
@@ -442,16 +429,74 @@ class _AppRequestHandler(StreamRequestHandler):
 
         return request_length, _read_body, _remaining
 
-    @staticmethod
-    def _keep_alive(headers: Headers) -> bool:
-        connection = (headers.get("Connection") or "").lower()
-        return "close" not in connection
+    def _discard_unread_body(self, remaining: int) -> bool:
+        """Discard `remaining` unread body bytes; return False if connection must close."""
+        if remaining == 0:
+            return True
+        if remaining > _MAX_DRAIN:
+            return False
+        try:
+            while remaining > 0:
+                part = self.rfile.read(min(remaining, 8192))
+                if not part:
+                    return False
+                remaining -= len(part)
+        except OSError:
+            return False
+        return True
 
-    def _safe_write(
+    def _send_response(
         self, response: Response, method: str, keep_alive: bool
     ) -> bool:
+        """Write status, headers, and body, then flush; return False on I/O error."""
         try:
-            self._write_response(response, method, keep_alive)
+            length = response.content_length()
+            # Iterator bodies may still declare a length (e.g. byte ranges).
+            declared = response.headers.get("Content-Length")
+            if length is None and declared is not None:
+                length = int(declared)
+
+            headers = {
+                n: v
+                for n, v in response.headers.items()
+                if n.lower() not in self._MANAGED_HEADERS
+            }
+            incoming_headers = {n.lower() for n in headers}
+            body_allowed = (
+                method.upper() != "HEAD"
+                and response.status not in _BODYLESS_STATUSES
+            )
+            use_chunked = body_allowed and length is None
+
+            try:
+                reason = HTTPStatus(response.status).phrase
+            except ValueError:
+                reason = ""
+
+            lines = [
+                f"HTTP/1.1 {response.status} {reason}",
+                "Server: WebCan",
+                f"Date: {formatdate(usegmt=True)}",
+            ]
+            lines.extend(f"{name}: {value}" for name, value in headers.items())
+            if response.status not in _BODYLESS_STATUSES:
+                if use_chunked:
+                    lines.append("Transfer-Encoding: chunked")
+                elif length is not None:
+                    lines.append(f"Content-Length: {length}")
+                if length != 0 and "content-type" not in incoming_headers:
+                    lines.append(f"Content-Type: {_FALLBACK_CONTENT_TYPE}")
+            lines.append(
+                "Connection: keep-alive" if keep_alive else "Connection: close"
+            )
+            self.wfile.write(
+                ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
+            )
+
+            if body_allowed:
+                self._stream_response_body(
+                    response, method, length, use_chunked
+                )
             self.wfile.flush()
             return True
         except (_ConnectionClosed, ConnectionError, TimeoutError):
@@ -462,55 +507,14 @@ class _AppRequestHandler(StreamRequestHandler):
             )
             return False
 
-    def _write_response(
-        self, response: Response, method: str, keep_alive: bool
-    ) -> None:
-        length = response.content_length()
-        # Iterator bodies may still declare a length (e.g. byte ranges).
-        declared = response.headers.get("Content-Length")
-        if length is None and declared is not None:
-            length = int(declared)
-
-        headers = {
-            n: v
-            for n, v in response.headers.items()
-            if n.lower() not in self._MANAGED_HEADERS
-        }
-        incoming_headers = {n.lower() for n in headers}
-        body_allowed = (
-            method.upper() != "HEAD"
-            and response.status not in _BODYLESS_STATUSES
-        )
-        use_chunked = body_allowed and length is None
-
-        lines = [
-            f"HTTP/1.1 {response.status} {self._reason(response.status)}",
-            "Server: WebCan",
-            f"Date: {formatdate(usegmt=True)}",
-        ]
-        lines.extend(f"{name}: {value}" for name, value in headers.items())
-        if response.status not in _BODYLESS_STATUSES:
-            if use_chunked:
-                lines.append("Transfer-Encoding: chunked")
-            elif length is not None:
-                lines.append(f"Content-Length: {length}")
-            if length != 0 and "content-type" not in incoming_headers:
-                lines.append(f"Content-Type: {_FALLBACK_CONTENT_TYPE}")
-        lines.append(
-            "Connection: keep-alive" if keep_alive else "Connection: close"
-        )
-        self.wfile.write(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
-
-        if body_allowed:
-            self._write_body(response, method, length, use_chunked)
-
-    def _write_body(
+    def _stream_response_body(
         self,
         response: Response,
         method: str,
         length: int | None,
         use_chunked: bool,
     ) -> None:
+        """Stream response body chunks (chunked or fixed-length) to `self.wfile`."""
         try:
             if use_chunked:
                 for chunk in response.iter_body():
@@ -539,10 +543,3 @@ class _AppRequestHandler(StreamRequestHandler):
                 "Error while streaming body to %s", method
             )
             raise _ConnectionClosed from exc_info
-
-    @staticmethod
-    def _reason(status: int) -> str:
-        try:
-            return HTTPStatus(status).phrase
-        except ValueError:
-            return ""
