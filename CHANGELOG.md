@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.2] - 2026-12-13
+
+- simplified server request parsing and updated dev-notes in README
+
 ## [0.3.1] - 2026-11-28
 
 - fixed an issue where a keep-alive connection would break (leak into the request using that connection) if a handler did not fully read the request buffer
