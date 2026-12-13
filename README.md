@@ -114,7 +114,7 @@ Doesn't:
 
 ## For developers
 
-Here is a quick tour:
+This sections provides a starting point for future development.
 
 ### The building blocks
 
@@ -132,7 +132,7 @@ Here is a quick tour:
   - First matching route wins, by insertion order.
 - **`server.py`**, wiring:
   - `App` ties registration, routing and dispatch together.
-  - internal `_AppRequestHandler` is the strict HTTP/1.1 parser that sits directly at the socket; all of the wire-level logic (parsing, header writing, connection handling) is done here
+  - internal `_AppRequestHandler` is the HTTP/1.1 parser that interacts directly with the socket; all of the wire-level logic (parsing, header writing, connection handling) is done here
   - `_Server` is a threaded TCP server
 - **`runner.py`**
   - contains `load_app("module:attr")` and the hot-reload dev supervisor (through `run_dev`).
@@ -142,51 +142,35 @@ Here is a quick tour:
 
 ### Runtime view: a normal request
 
-Here's how the pieces talk during a live request over a socket:
+Below is a brief overview for information flow during a request:
 
 ```
-socket
-  │
-  ▼
-_AppRequestHandler.handle()          # loops per keep-alive connection
-  └─ _handle_one()
-       ├─ _read_request()            # parse request line, headers, body
-       │    └─ builds Request
-       └─ App.dispatch(request)      # never raises; logs one line
-            └─ App._handle(request)
-                 ├─ Router.resolve(path)         -> RoutingResult
-                 │    └─ Route.match(path)       -> path_params
-                 ├─ (OPTIONS? -> 204 + Allow)
-                 ├─ pick handler by method
-                 └─ Handler.handle(request)
-                      └─ handler.get/post/...    -> Response
-       ├─ Response
-       └─ _safe_write(response)      # back in _handle_one
-            └─ _write_response()
-                 ├─ status line + headers (Server, Date, Connection, ...)
-                 └─ _write_body()    -> Response.iter_body() chunks
+# loops per keep-alive connection
+_AppRequestHandler.handle()
+  |  # returns whether to keep alive
+  └─ _AppRequestHandler._serve_next_request()
+       ├─ _AppRequestHandler._read_request()
+       |  # never raises
+       ├─ App.dispatch(request)
+       │    └─ App._handle(request)
+       │         ├─ Router.resolve(path)
+       │         │    └─ Route.match(path)
+       │         └─ Handler.handle(request)
+       │              └─ handler.get/post/...
+       └─ _AppRequestHandler._send_response
 ```
-
-Note:
-
-- `dispatch` is the boundary for broadly catching exceptions:
-  An `HTTPError` becomes a plain-text response and anything else is logged as 500.
-  Either way the caller always gets a `Response`.
-- The parser decides `keep_alive` up front; `_handle_one` returns whether to loop again.
-- HEAD is routed to the `get` hook but the body is suppressed at write time.
-  OPTIONS never reaches a handler: `App._handle` answers it with an `Allow` header built from the registered methods.
 
 ### Running the framework tests
 
 Run discovery from the parent directory of the package:
 
 ```bash
-python -m unittest discover webcan/tests -t ..
+python3 -m unittest discover webcan/tests -t .
 ```
 
 Or a subset as, e.g.,
 ```bash
-python -m unittest webcan.tests.test_server_wire.TestBodyAndSmuggling
+python3 -m unittest webcan.tests.test_server_wire.TestBodyAndSmuggling
 ```
 
 Or use Docker through the provided `Makefile` target `test`.
