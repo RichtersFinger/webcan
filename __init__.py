@@ -5,6 +5,7 @@ from .models import Headers, HTTPError, Request, Response
 from .runner import load_app, run_dev
 from .server import App
 from .testing import TestClient, TestResponse
+from .websockets import WebSocket, WebSocketHandler
 
 
 __version__ = "0.3.2"
@@ -20,6 +21,8 @@ __all__ = [
     "StaticHandler",
     "TestClient",
     "TestResponse",
+    "WebSocket",
+    "WebSocketHandler",
     "load_app",
     "run_dev",
 ]

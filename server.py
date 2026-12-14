@@ -20,6 +20,7 @@ import time
 from .handlers import Handler, StaticHandler
 from .models import Headers, HTTPError, Request, Response
 from .routing import Router
+from .websockets import WebSocketHandler, serve_websocket
 
 
 _BODYLESS_STATUSES = {204, 304}
@@ -414,35 +415,20 @@ class _AppRequestHandler(StreamRequestHandler):
             self._send_response(error.to_response(), "GET", keep_alive=False)
             return
 
-        def send_101(subprotocol: str | None) -> None:
-            lines = [
-                "HTTP/1.1 101 Switching Protocols",
-                "Upgrade: websocket",
-                "Connection: Upgrade",
-                f"Sec-WebSocket-Accept: {accept_key}",
-            ]
-            if subprotocol is not None:
-                lines.append(f"Sec-WebSocket-Protocol: {subprotocol}")
-            self.wfile.write(
-                ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
-            )
-            self.wfile.flush()
-
         # Clear HTTP read timeout so idle WebSocket connections do not drop.
         self.connection.settimeout(None)
         try:
-            self._run_websocket(request, handler, send_101)
+            serve_websocket(
+                self.app,
+                request,
+                handler,
+                accept_key,
+                self.rfile,
+                self.wfile,
+                self.connection,
+            )
         except HTTPError as error:
             self._send_response(error.to_response(), "GET", keep_alive=False)
-
-    def _run_websocket(
-        self,
-        request: Request,
-        handler: Any,
-        send_101: Callable[[str | None], None],
-    ) -> None:
-        """Hand off the upgraded connection to the WebSocket runner."""
-        raise NotImplementedError("WebSocket runtime not yet implemented")
 
     def _read_request(self) -> tuple[Request, bool, Callable[[], int]]:
         """Read and validate one HTTP/1.1 request.
