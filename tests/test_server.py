@@ -10,6 +10,7 @@ from ..handlers import Handler
 from ..models import HTTPError, Request, Response
 from ..server import App, _Server
 from ..testing import TestClient
+from ..websockets import WebSocket, WebSocketHandler
 
 
 class _Echo(Handler):
@@ -242,3 +243,30 @@ class TestLifecycleCallbacks(unittest.TestCase):
     def test_defaults_are_noops(self):
         """`App.run` works without callbacks."""
         self._run(App(log=self._LOGGER))
+
+
+class TestRegisterWebSocket(unittest.TestCase):
+    """Test `WebSocketHandler` registration."""
+
+    def test_ws_handler_without_path_rejected(self):
+        """`App.register_ws` rejects handlers lacking a path template."""
+
+        class NoPath(WebSocketHandler):
+            pass
+
+        with self.assertRaises(ValueError):
+            App().register_ws(None, NoPath())
+
+    def test_ws_prefix_and_http_isolation(self):
+        """`App.register_ws` applies `url_prefix` and does not match HTTP GET."""
+
+        class Chat(WebSocketHandler):
+            path = "/chat"
+
+            def on_message(self, ws: WebSocket, message: str | bytes) -> None:
+                pass
+
+        app = App()
+        app.register_ws("/api", Chat())
+        self.assertEqual(TestClient(app).get("/api/chat").status, 404)
+        self.assertEqual(app._ws_router.resolve("/api/chat").path_params, {})
