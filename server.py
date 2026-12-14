@@ -8,6 +8,7 @@ from collections.abc import Callable
 from http import HTTPStatus
 from pathlib import Path
 from socketserver import ThreadingTCPServer, StreamRequestHandler
+from typing import Any
 from urllib.parse import unquote, urlsplit
 from email.utils import formatdate
 import time
@@ -91,6 +92,7 @@ class App:
             lambda _: None
         )
         self._router = Router()
+        self._ws_router = Router()
 
     def set_on_startup(self, callback: Callable[["App"], None]) -> None:
         """Overwrite on-startup callback."""
@@ -100,19 +102,8 @@ class App:
         """Overwrite on-shutdown callback."""
         self._on_shutdown = callback
 
-    def register(
-        self,
-        url_prefix: str | None,
-        handler: Handler,
-    ) -> None:
-        """Register a handler class (no-arg constructed) or instance.
-
-        :param url_prefix: Optional path prefix to prepend to the handler's
-            `path` template (must start with '/'; defaults to '/').
-        :param handler: `Handler` instance with a `path` template.
-        :raises ValueError: If no methods are resolvable, a method is
-            unknown, or `url_prefix` does not start with '/'.
-        """
+    def _resolve_template(self, url_prefix: str | None, handler: Any) -> str:
+        """Validate `handler.path` and prepend `url_prefix` if provided."""
         template = getattr(handler, "path", None)
         if not template:
             raise ValueError(
@@ -130,6 +121,22 @@ class App:
                 template = f"{prefix}{template}"
             else:
                 template = f"{prefix}/{template}"
+        return template
+
+    def register(
+        self,
+        url_prefix: str | None,
+        handler: Handler,
+    ) -> None:
+        """Register a handler class (no-arg constructed) or instance.
+
+        :param url_prefix: Optional path prefix to prepend to the handler's
+            `path` template (must start with '/'; defaults to '/').
+        :param handler: `Handler` instance with a `path` template.
+        :raises ValueError: If no methods are resolvable, a method is
+            unknown, or `url_prefix` does not start with '/'.
+        """
+        template = self._resolve_template(url_prefix, handler)
 
         methods = sorted(handler.implemented_methods())
         if not methods:
@@ -139,6 +146,23 @@ class App:
 
         for method in methods:
             self._router.add(method, template, handler)
+
+    def register_ws(
+        self,
+        url_prefix: str | None,
+        # FIXME: update type hint after implementing ws-handler class
+        handler: Any,
+    ) -> None:
+        """Register a WebSocket handler instance at `url_prefix` + `handler.path`.
+
+        :param url_prefix: Optional path prefix to prepend to the handler's
+            `path` template (must start with '/'; defaults to `None`).
+        :param handler: WebSocket handler instance with a `path` template.
+        :raises ValueError: If `handler.path` is missing, `url_prefix` does not
+            start with '/', or the path is already registered.
+        """
+        template = self._resolve_template(url_prefix, handler)
+        self._ws_router.add("GET", template, handler)
 
     def serve_static(self, url_prefix: str, target: Path) -> None:
         """Serve `target` under `url_prefix` via GET/HEAD.
