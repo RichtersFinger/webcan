@@ -2,7 +2,8 @@
 
 # WebCan
 
-Minimal, stdlib-only, threaded HTTP micro-framework. Zero runtime dependencies and easy to use as git submodule/drop-in package.
+Simple, stdlib-only, threaded HTTP micro-framework.
+Zero runtime dependencies and easy to use as git submodule/drop-in package.
 
 ## Usage as a git submodule
 
@@ -22,16 +23,38 @@ git submodule add https://github.com/RichtersFinger/webcan webcan
 ```python
 """Example application demonstrating the WebCan framework."""
 
+import json
 import logging
+import threading
 from pathlib import Path
 
-from webcan import App, Handler, HTTPError, Request, Response, run_dev
+from webcan import (
+    App,
+    Handler,
+    HTTPError,
+    Request,
+    Response,
+    WebSocket,
+    WebSocketHandler,
+    run_dev,
+)
 
 
 USERS: dict[str, dict[str, str]] = {
     "1": {"id": "1", "name": "Ada Lovelace"},
     "2": {"id": "2", "name": "Alan Turing"},
 }
+SUBSCRIBERS: set[WebSocket] = set()
+SUBSCRIBERS_LOCK = threading.Lock()
+
+
+def notify_users(event: str, user: dict[str, str]) -> None:
+    """Broadcast a user-change event to all connected WebSocket clients."""
+    payload = json.dumps({"event": event, "user": user})
+    with SUBSCRIBERS_LOCK:
+        clients = list(SUBSCRIBERS)
+    for ws in clients:
+        ws.send_text(payload)
 
 
 class UserListHandler(Handler):
@@ -49,6 +72,7 @@ class UserListHandler(Handler):
         user_id = str(max((int(key) for key in USERS), default=0) + 1)
         user = {"id": user_id, "name": str(data["name"])}
         USERS[user_id] = user
+        notify_users("created", user)
         return Response.json(user, status=201)
 
 
@@ -64,18 +88,39 @@ class UserHandler(Handler):
         return Response.json(user)
 
     def delete(self, request: Request) -> Response:
-        if USERS.pop(request.path_params["user_id"], None) is None:
+        user = USERS.pop(request.path_params["user_id"], None)
+        if user is None:
             raise HTTPError(404, "Unknown user")
+        notify_users("deleted", user)
         return Response.no_content()
+
+
+class UserEventsSocket(WebSocketHandler):
+    """WebSocket endpoint streaming user creation/deletion notifications."""
+
+    path = "/ws/users"
+
+    def on_connect(self, ws: WebSocket) -> None:
+        ws.accept()
+        with SUBSCRIBERS_LOCK:
+            SUBSCRIBERS.add(ws)
+
+    def on_close(self, ws: WebSocket, code: int, reason: str) -> None:
+        with SUBSCRIBERS_LOCK:
+            SUBSCRIBERS.discard(ws)
 
 
 def create_app() -> App:
     """Build and configure the demo application."""
     app_ = App()
-    app_.register(UserListHandler())
-    app_.register(UserHandler())
+    app_.register(None, UserListHandler())
+    app_.register(None, UserHandler())
+    app_.register_ws(None, UserEventsSocket())
 
-    app_.serve_static("/", Path("public"))
+    static_dir = Path("public")
+    if static_dir.is_dir():
+        app_.serve_static("/", static_dir / "index.html")
+        app_.serve_static("/", static_dir)
     return app_
 
 
@@ -103,12 +148,13 @@ Offers:
 - Static file serving with ETag, Last-Modified, conditional GET and byte ranges
 - Strict request parsing (rejects chunked bodies, header folding, oversized input)
 - Hot-reload dev server
+- RFC 6455 WebSockets (text/binary, ping/pong, close handshake, fragmentation, origin checks)
 - a socket-free test client
 - Zero runtime dependencies
 
 Doesn't:
 - No HTTPS/TLS (put it behind a reverse proxy)
-- No HTTP/2 or WebSockets
+- No HTTP/2
 - No async
 - No middleware, sessions, templating, ORM or auth
 
@@ -139,6 +185,7 @@ This sections provides a starting point for future development.
   - reloading works by re-spawning the process as a child passing along settings as environment variables
 - **`testing.py`**, `TestClient` drives an `App` through `dispatch` directly, no sockets involved.
   Intended for fast, deterministic tests of the app's handler-wiring.
+- **`websockets.py`**, `WebSocket`, `WebSocketHandler`, and `serve_websocket` implementing RFC 6455 framing and connection lifecycle.
 
 ### Runtime view: a normal request
 
