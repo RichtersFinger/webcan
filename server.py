@@ -2,6 +2,9 @@
 pipeline, and the threaded server.
 """
 
+import base64
+import binascii
+import hashlib
 import logging
 import re
 import threading
@@ -53,6 +56,10 @@ _HEADER_VALUE_RE = re.compile(r"[^\x00-\x08\x0a-\x1f\x7f]*")
 
 _MAX_DRAIN = 64 * 1024
 """Max unread request-body bytes drained to keep a connection alive."""
+
+
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+"""RFC 6455 magic GUID for Sec-WebSocket-Accept."""
 
 
 class _ConnectionClosed(Exception):
@@ -352,12 +359,90 @@ class _AppRequestHandler(StreamRequestHandler):
             self._send_response(error.to_response(), "GET", keep_alive=False)
             return False
 
+        if request.headers.get("Upgrade", "").lower() == "websocket":
+            self._handle_websocket_upgrade(request, remaining_body_bytes())
+            return False
+
         response = self.app.dispatch(request)
         # Drain unread body before writing so 'Connection:' is truthful.
         if keep_alive:
             keep_alive = self._discard_unread_body(remaining_body_bytes())
         sent = self._send_response(response, request.method, keep_alive)
         return keep_alive and sent
+
+    def _handle_websocket_upgrade(
+        self, request: Request, remaining_body: int
+    ) -> None:
+        """Validate an RFC 6455 upgrade request, send 101, and hand off socket."""
+        try:
+            if request.method != "GET":
+                raise HTTPError(400, "WebSocket upgrade requires GET")
+            if remaining_body > 0:
+                raise HTTPError(400, "WebSocket upgrade must not have a body")
+
+            conn_tokens = {
+                token.strip().lower()
+                for val in request.headers.get_all("Connection")
+                for token in val.split(",")
+            }
+            if "upgrade" not in conn_tokens:
+                raise HTTPError(400, "Connection header must include Upgrade")
+
+            if request.headers.get("Sec-WebSocket-Version") != "13":
+                raise HTTPError(
+                    426,
+                    "Upgrade Required",
+                    headers={"Sec-WebSocket-Version": "13"},
+                )
+
+            key = request.headers.get("Sec-WebSocket-Key", "").strip()
+            try:
+                decoded_key = base64.b64decode(key, validate=True)
+            except (binascii.Error, ValueError) as e:
+                raise HTTPError(400, "Invalid Sec-WebSocket-Key") from e
+            if len(decoded_key) != 16:
+                raise HTTPError(400, "Invalid Sec-WebSocket-Key")
+
+            resolution = self.app._ws_router.resolve(request.path)
+            request.path_params = resolution.path_params
+            handler = resolution.handlers["GET"]
+
+            accept_key = base64.b64encode(
+                hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()
+            ).decode("ascii")
+        except HTTPError as error:
+            self._send_response(error.to_response(), "GET", keep_alive=False)
+            return
+
+        def send_101(subprotocol: str | None) -> None:
+            lines = [
+                "HTTP/1.1 101 Switching Protocols",
+                "Upgrade: websocket",
+                "Connection: Upgrade",
+                f"Sec-WebSocket-Accept: {accept_key}",
+            ]
+            if subprotocol is not None:
+                lines.append(f"Sec-WebSocket-Protocol: {subprotocol}")
+            self.wfile.write(
+                ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
+            )
+            self.wfile.flush()
+
+        # Clear HTTP read timeout so idle WebSocket connections do not drop.
+        self.connection.settimeout(None)
+        try:
+            self._run_websocket(request, handler, send_101)
+        except HTTPError as error:
+            self._send_response(error.to_response(), "GET", keep_alive=False)
+
+    def _run_websocket(
+        self,
+        request: Request,
+        handler: Any,
+        send_101: Callable[[str | None], None],
+    ) -> None:
+        """Hand off the upgraded connection to the WebSocket runner."""
+        raise NotImplementedError("WebSocket runtime not yet implemented")
 
     def _read_request(self) -> tuple[Request, bool, Callable[[], int]]:
         """Read and validate one HTTP/1.1 request.
