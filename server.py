@@ -4,6 +4,7 @@ pipeline, and the threaded server.
 
 import logging
 import re
+import threading
 from collections.abc import Callable
 from http import HTTPStatus
 from pathlib import Path
@@ -93,6 +94,8 @@ class App:
         )
         self._router = Router()
         self._ws_router = Router()
+        self._ws_lock = threading.Lock()
+        self._active_websockets: set[Any] = set()
 
     def set_on_startup(self, callback: Callable[["App"], None]) -> None:
         """Overwrite on-startup callback."""
@@ -254,6 +257,7 @@ class App:
                 self.log.warning("Shutting down (Ctrl-C again to force)")
             finally:
                 try:
+                    self._close_active_websockets()
                     server.shutdown()
                 except KeyboardInterrupt:
                     self.log.warning("Forced shutdown")
@@ -263,6 +267,25 @@ class App:
                     # pylint: disable=broad-exception-caught
                     except Exception:
                         self.error_log.exception("Shutdown callback failed")
+
+    def _track_ws(self, ws: Any) -> None:
+        with self._ws_lock:
+            self._active_websockets.add(ws)
+
+    def _untrack_ws(self, ws: Any) -> None:
+        with self._ws_lock:
+            self._active_websockets.discard(ws)
+
+    def _close_active_websockets(self) -> None:
+        """Close active WebSockets so threaded server shutdown does not hang."""
+        with self._ws_lock:
+            sockets = list(self._active_websockets)
+        for ws in sockets:
+            try:
+                ws.close(code=1001, reason="Server shutting down", force=True)
+            # pylint: disable=broad-exception-caught
+            except Exception:
+                pass
 
     def _handle(self, request: Request) -> Response:
         resolution = self._router.resolve(request.path)
