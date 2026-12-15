@@ -23,6 +23,14 @@ class TestHeaders(unittest.TestCase):
         headers = Headers([("X-Custom", "1")])
         self.assertEqual(list(headers), ["X-Custom"])
 
+    def test_get_all_preserves_repeated_headers(self):
+        """`Headers.get_all` returns all repeated values while single lookup
+        keeps the latest."""
+        headers = Headers([("Connection", "keep-alive"), ("connection", "Upgrade")])
+        self.assertEqual(headers["Connection"], "Upgrade")
+        self.assertEqual(headers.get_all("connection"), ["keep-alive", "Upgrade"])
+        self.assertEqual(headers.get_all("X-Missing"), [])
+
 
 class TestRequest(unittest.TestCase):
     """Test class `Request`."""
