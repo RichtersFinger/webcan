@@ -92,6 +92,8 @@ class _EchoSocket(WebSocketHandler):
             raise HTTPError(403, "Forbidden")
         proto = "chat" if "chat" in ws.subprotocols else None
         ws.accept(subprotocol=proto)
+        if ws.query.get("fail_after_accept") == "1":
+            raise HTTPError(500, "Late failure")
         ws.send_text(f"joined:{ws.path_params['room']}")
 
     def on_message(self, ws: WebSocket, message: str | bytes) -> None:
@@ -181,6 +183,12 @@ class TestWebSockets(unittest.TestCase):
 
         self.assertEqual(self._connect("/ws/a?deny=1")[2], 403)
         self.assertEqual(self._connect("/missing")[2], 404)
+
+        _, rfile, status, _, _ = self._connect("/ws/a?fail_after_accept=1")
+        self.assertEqual(status, 101)
+        _, opcode, payload = _read_server_frame(rfile)
+        self.assertEqual(opcode, 0x8)
+        self.assertEqual(struct.unpack("!H", payload[:2])[0], 1011)
         self.assertEqual(self._connect("/ws/a", method="POST")[2], 400)
         self.assertEqual(
             self._connect(

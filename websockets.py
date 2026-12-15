@@ -380,7 +380,20 @@ def serve_websocket(
             origins = ws.headers.get_all("Origin")
             if len(origins) != 1 or origins[0] not in handler.allowed_origins:
                 raise HTTPError(403, "Origin not allowed")
-        handler.on_connect(ws)
+        try:
+            handler.on_connect(ws)
+        except HTTPError as error:
+            if not ws.accepted:
+                raise
+            app.error_log.exception(
+                "HTTPError after WebSocket accept for %s: %s",
+                request.path,
+                error,
+            )
+            ws.close_code = 1011
+            ws.close_reason = "Internal server error"
+            ws.close(ws.close_code, ws.close_reason)
+            return
         if not ws.accepted:
             ws.accept()
 
