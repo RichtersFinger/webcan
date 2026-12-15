@@ -109,6 +109,10 @@ class _OriginSocket(WebSocketHandler):
     path = "/ws-origin"
     allowed_origins = ("https://example.com",)
 
+    def on_connect(self, ws: WebSocket) -> None:
+        # Override without super() to ensure origin check still runs.
+        ws.accept()
+
 
 class TestWebSockets(unittest.TestCase):
     """Wire-level tests for RFC 6455 WebSocket support."""
@@ -223,8 +227,19 @@ class TestWebSockets(unittest.TestCase):
         self.assertEqual(headers["sec-websocket-version"], "13")
 
     def test_origin_check(self):
-        """`allowed_origins` rejects missing or mismatched Origin with 403."""
+        """`allowed_origins` rejects missing, ambiguous, or mismatched Origin
+        with 403 even when `on_connect` is overridden."""
         self.assertEqual(self._connect("/ws-origin")[2], 403)
+        self.assertEqual(
+            self._connect(
+                "/ws-origin",
+                extra_headers=[
+                    "Origin: https://example.com",
+                    "Origin: https://evil.com",
+                ],
+            )[2],
+            403,
+        )
         self.assertEqual(
             self._connect(
                 "/ws-origin", extra_headers=["Origin: https://example.com"]

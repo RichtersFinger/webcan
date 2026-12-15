@@ -346,10 +346,6 @@ class WebSocketHandler(abc.ABC):
 
         Raise :class:`HTTPError` before calling `ws.accept()` to reject.
         """
-        if self.allowed_origins is not None:
-            origin = ws.headers.get("Origin")
-            if origin not in self.allowed_origins:
-                raise HTTPError(403, "Origin not allowed")
         ws.accept()
 
     def on_message(self, ws: WebSocket, message: str | bytes) -> None:
@@ -380,6 +376,10 @@ def serve_websocket(
 
     app._track_ws(ws)
     try:
+        if handler.allowed_origins is not None:
+            origins = ws.headers.get_all("Origin")
+            if len(origins) != 1 or origins[0] not in handler.allowed_origins:
+                raise HTTPError(403, "Origin not allowed")
         handler.on_connect(ws)
         if not ws.accepted:
             ws.accept()
