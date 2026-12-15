@@ -183,19 +183,30 @@ class WebSocket:
             reason_bytes = reason.encode("utf-8")[: _MAX_CONTROL_PAYLOAD - 2]
             payload = struct.pack("!H", code) + reason_bytes
 
-        with self._write_lock:
-            if self._accepted and not self._close_sent and not self._closed:
-                self._close_sent = True
-                try:
-                    self._write_frame_unlocked(_OP_CLOSE, payload)
-                except OSError:
-                    pass
-            if force:
-                self._closed = True
-                try:
-                    self._connection.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
+        # On forced shutdown, bound the wait for _write_lock so a stalled write
+        # cannot hang shutdown; send Close best-effort and always shut down.
+        acquired = (
+            self._write_lock.acquire(timeout=0.1)
+            if force
+            else self._write_lock.acquire()
+        )
+        if acquired:
+            try:
+                if self._accepted and not self._close_sent and not self._closed:
+                    self._close_sent = True
+                    try:
+                        self._write_frame_unlocked(_OP_CLOSE, payload)
+                    except OSError:
+                        pass
+            finally:
+                self._write_lock.release()
+
+        if force:
+            self._closed = True
+            try:
+                self._connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def recv(self) -> str | bytes | None:
         """Receive the next complete text/binary message, or `None` on close."""
