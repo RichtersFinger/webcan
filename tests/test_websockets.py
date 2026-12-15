@@ -284,9 +284,15 @@ class TestWebSockets(unittest.TestCase):
     def test_protocol_errors_close_with_expected_codes(self):
         """Unmasked frames, RSV bits, invalid UTF-8, and oversized payloads
         close with 1002/1007/1009."""
+        non_minimal_16 = (
+            struct.pack("!BBH", 0x81, 0x80 | 126, 5)
+            + b"\x00\x00\x00\x00hello"
+        )
         cases = [
             (_ws_frame(0x1, b"hi", masked=False), 1002),
             (_ws_frame(0x1, b"hi", rsv=1), 1002),
+            (non_minimal_16, 1002),
+            (_ws_frame(0x8, struct.pack("!H", 2999)), 1002),
             (_ws_frame(0x1, b"\xff\xfe"), 1007),
             (_ws_frame(0x2, b"x" * 65), 1009),
         ]

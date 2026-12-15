@@ -27,8 +27,21 @@ _CONTROL_OPCODES = {_OP_CLOSE, _OP_PING, _OP_PONG}
 _MAX_CONTROL_PAYLOAD = 125
 _MAX_MESSAGE_BYTES = 10 * 1024 * 1024
 
-# Close codes that must never be sent on the wire per RFC 6455 section 7.4.1.
-_FORBIDDEN_WIRE_CODES = {1004, 1005, 1006, 1015}
+# Close codes defined for wire use per RFC 6455 section 7.4.1 / IANA.
+_VALID_PROTOCOL_CLOSE_CODES = {
+    1000,
+    1001,
+    1002,
+    1003,
+    1007,
+    1008,
+    1009,
+    1010,
+    1011,
+    1012,
+    1013,
+    1014,
+}
 
 
 class _ProtocolError(Exception):
@@ -42,9 +55,7 @@ class _ProtocolError(Exception):
 
 def _is_valid_wire_close_code(code: int) -> bool:
     """Return True if `code` is valid on the wire per RFC 6455 section 7.4."""
-    if code in _FORBIDDEN_WIRE_CODES:
-        return False
-    return (1000 <= code <= 2999 and code >= 1000) or (3000 <= code <= 4999)
+    return code in _VALID_PROTOCOL_CLOSE_CODES or 3000 <= code <= 4999
 
 
 def _unmask(payload: bytes, mask: bytes) -> bytes:
@@ -180,7 +191,10 @@ class WebSocket:
         """Send a Close frame if not already sent, and optionally abort socket."""
         payload = b""
         if _is_valid_wire_close_code(code):
-            reason_bytes = reason.encode("utf-8")[: _MAX_CONTROL_PAYLOAD - 2]
+            reason_bytes = reason.encode("utf-8")
+            while len(reason_bytes) > _MAX_CONTROL_PAYLOAD - 2:
+                reason = reason[:-1]
+                reason_bytes = reason.encode("utf-8")
             payload = struct.pack("!H", code) + reason_bytes
 
         # On forced shutdown, bound the wait for _write_lock so a stalled write
@@ -308,10 +322,12 @@ class WebSocket:
         length = b2 & 0x7F
         if length == 126:
             (length,) = struct.unpack("!H", self._read_exact(2))
+            if length < 126:
+                raise _ProtocolError(1002, "Non-minimal 16-bit payload length")
         elif length == 127:
             (length,) = struct.unpack("!Q", self._read_exact(8))
-            if length >> 63:
-                raise _ProtocolError(1002, "Invalid 64-bit payload length")
+            if (length >> 63) or length <= 0xFFFF:
+                raise _ProtocolError(1002, "Non-minimal 64-bit payload length")
 
         if opcode in _CONTROL_OPCODES:
             if not fin:
