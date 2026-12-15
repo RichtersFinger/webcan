@@ -198,6 +198,12 @@ class WebSocket:
                         self._write_frame_unlocked(_OP_CLOSE, payload)
                     except OSError:
                         pass
+                    if not force:
+                        # Bound how long recv() waits for the peer's Close frame.
+                        try:
+                            self._connection.settimeout(5.0)
+                        except OSError:
+                            pass
             finally:
                 self._write_lock.release()
 
@@ -227,6 +233,10 @@ class WebSocket:
                         self.close(code if code != 1005 else 1000, reason)
                     return None
                 # Pong frames are ignored; control frames may interleave fragments.
+                continue
+
+            # After a local close(), discard data frames until peer Close.
+            if self._close_sent:
                 continue
 
             if opcode == _OP_CONTINUATION:

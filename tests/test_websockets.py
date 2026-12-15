@@ -98,6 +98,9 @@ class _EchoSocket(WebSocketHandler):
 
     def on_message(self, ws: WebSocket, message: str | bytes) -> None:
         if isinstance(message, str):
+            if message == "quit":
+                ws.close(1000, "done")
+                return
             ws.send_text(message.upper())
         else:
             ws.send_bytes(message)
@@ -310,3 +313,19 @@ class TestWebSockets(unittest.TestCase):
         self.assertEqual(opcode, 0x8)
         self.assertEqual(struct.unpack("!H", payload[:2])[0], 1001)
         self.assertTrue(self.echo.closed_event.wait(timeout=1.0))
+
+    def test_local_close_stops_message_delivery(self):
+        """After `ws.close()`, further data frames are ignored until peer Close."""
+        sock, rfile, status, _, _ = self._connect("/ws/local-close")
+        self.assertEqual(status, 101)
+        _read_server_frame(rfile)
+
+        sock.sendall(_ws_frame(0x1, b"quit"))
+        _, opcode, payload = _read_server_frame(rfile)
+        self.assertEqual(opcode, 0x8)
+        self.assertEqual(struct.unpack("!H", payload[:2])[0], 1000)
+
+        sock.sendall(_ws_frame(0x1, b"after-close"))
+        sock.sendall(_ws_frame(0x8, struct.pack("!H", 1000) + b"ack"))
+        self.assertTrue(self.echo.closed_event.wait(timeout=1.0))
+        self.assertEqual(self.echo.closed[-1], (1000, "ack"))
