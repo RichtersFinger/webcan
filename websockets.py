@@ -211,8 +211,7 @@ class WebSocket:
     def recv(self) -> str | bytes | None:
         """Receive the next complete text/binary message, or `None` on close."""
         message_opcode: int | None = None
-        fragments: list[bytes] = []
-        total_bytes = 0
+        buffer = bytearray()
 
         while True:
             fin, opcode, payload = self._read_frame()
@@ -240,19 +239,17 @@ class WebSocket:
                     )
                 message_opcode = opcode
 
-            total_bytes += len(payload)
-            if total_bytes > self._max_message_bytes:
+            if len(buffer) + len(payload) > self._max_message_bytes:
                 raise _ProtocolError(1009, "Message too big")
-            fragments.append(payload)
+            buffer.extend(payload)
 
             if fin:
-                data = b"".join(fragments)
                 if message_opcode == _OP_TEXT:
                     try:
-                        return data.decode("utf-8")
+                        return buffer.decode("utf-8")
                     except UnicodeDecodeError as e:
                         raise _ProtocolError(1007, "Invalid UTF-8") from e
-                return data
+                return bytes(buffer)
 
     def _send_frame(self, opcode: int, payload: bytes) -> None:
         with self._write_lock:
