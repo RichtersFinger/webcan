@@ -12,7 +12,6 @@ from collections.abc import Callable
 from http import HTTPStatus
 from pathlib import Path
 from socketserver import ThreadingTCPServer, StreamRequestHandler
-from typing import Any
 from urllib.parse import unquote, urlsplit
 from email.utils import formatdate
 import time
@@ -20,7 +19,7 @@ import time
 from .handlers import Handler, StaticHandler
 from .models import Headers, HTTPError, Request, Response
 from .routing import Router
-from .websockets import WebSocketHandler, serve_websocket
+from .websockets import WebSocket, WebSocketHandler, serve_websocket
 
 
 _BODYLESS_STATUSES = {204, 304}
@@ -103,7 +102,7 @@ class App:
         self._router = Router()
         self._ws_router = Router()
         self._ws_lock = threading.Lock()
-        self._active_websockets: set[Any] = set()
+        self._active_websockets: set[WebSocket] = set()
 
     def set_on_startup(self, callback: Callable[["App"], None]) -> None:
         """Overwrite on-startup callback."""
@@ -113,7 +112,9 @@ class App:
         """Overwrite on-shutdown callback."""
         self._on_shutdown = callback
 
-    def _resolve_template(self, url_prefix: str | None, handler: Any) -> str:
+    def _resolve_template(
+        self, url_prefix: str | None, handler: Handler | WebSocketHandler
+    ) -> str:
         """Validate `handler.path` and prepend `url_prefix` if provided."""
         template = getattr(handler, "path", None)
         if not template:
@@ -161,8 +162,7 @@ class App:
     def register_ws(
         self,
         url_prefix: str | None,
-        # FIXME: update type hint after implementing ws-handler class
-        handler: Any,
+        handler: WebSocketHandler,
     ) -> None:
         """Register a WebSocket handler instance at `url_prefix` + `handler.path`.
 
@@ -276,11 +276,11 @@ class App:
                     except Exception:
                         self.error_log.exception("Shutdown callback failed")
 
-    def _track_ws(self, ws: Any) -> None:
+    def _track_ws(self, ws: WebSocket) -> None:
         with self._ws_lock:
             self._active_websockets.add(ws)
 
-    def _untrack_ws(self, ws: Any) -> None:
+    def _untrack_ws(self, ws: WebSocket) -> None:
         with self._ws_lock:
             self._active_websockets.discard(ws)
 
