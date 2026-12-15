@@ -417,18 +417,21 @@ class _AppRequestHandler(StreamRequestHandler):
 
         # Clear HTTP read timeout so idle WebSocket connections do not drop.
         self.connection.settimeout(None)
+        ws = WebSocket(
+            request=request,
+            accept_key=accept_key,
+            rfile=self.rfile,
+            wfile=self.wfile,
+            connection=self.connection,
+            max_message_bytes=handler.max_message_bytes,
+        )
+        self.app._track_ws(ws)
         try:
-            serve_websocket(
-                self.app,
-                request,
-                handler,
-                accept_key,
-                self.rfile,
-                self.wfile,
-                self.connection,
-            )
+            serve_websocket(self.app.error_log, ws, handler)
         except HTTPError as error:
             self._send_response(error.to_response(), "GET", keep_alive=False)
+        finally:
+            self.app._untrack_ws(ws)
 
     def _read_request(self) -> tuple[Request, bool, Callable[[], int]]:
         """Read and validate one HTTP/1.1 request.

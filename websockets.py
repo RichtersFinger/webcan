@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 import abc
+import logging
 import socket
 import struct
 import threading
-from typing import TYPE_CHECKING, BinaryIO
+from typing import BinaryIO
 
 from .models import Headers, HTTPError, Request
-
-if TYPE_CHECKING:
-    from .server import App
 
 
 _OP_CONTINUATION = 0x0
@@ -379,25 +377,11 @@ class WebSocketHandler(abc.ABC):
 
 
 def serve_websocket(
-    app: App,
-    request: Request,
+    error_log: logging.Logger,
+    ws: WebSocket,
     handler: WebSocketHandler,
-    accept_key: str,
-    rfile: BinaryIO,
-    wfile: BinaryIO,
-    connection: socket.socket,
 ) -> None:
     """Run the WebSocket lifecycle for an upgraded connection."""
-    ws = WebSocket(
-        request=request,
-        accept_key=accept_key,
-        rfile=rfile,
-        wfile=wfile,
-        connection=connection,
-        max_message_bytes=handler.max_message_bytes,
-    )
-
-    app._track_ws(ws)
     try:
         if handler.allowed_origins is not None:
             origins = ws.headers.get_all("Origin")
@@ -408,9 +392,9 @@ def serve_websocket(
         except HTTPError as error:
             if not ws.accepted:
                 raise
-            app.error_log.exception(
+            error_log.exception(
                 "HTTPError after WebSocket accept for %s: %s",
-                request.path,
+                ws.path,
                 error,
             )
             ws.close_code = 1011
@@ -428,9 +412,9 @@ def serve_websocket(
                 handler.on_message(ws, message)
             # pylint: disable=broad-exception-caught
             except Exception as error:
-                app.error_log.exception(
+                error_log.exception(
                     "Unhandled error in WebSocket %s: %s",
-                    request.path,
+                    ws.path,
                     error,
                 )
                 ws.close(1011, "Internal server error")
@@ -443,12 +427,11 @@ def serve_websocket(
         if ws.close_code == 1005:
             ws.close_code = 1006
     finally:
-        app._untrack_ws(ws)
         if ws.accepted:
             try:
                 handler.on_close(ws, ws.close_code, ws.close_reason)
             # pylint: disable=broad-exception-caught
             except Exception:
-                app.error_log.exception(
-                    "Error in WebSocket on_close for %s", request.path
+                error_log.exception(
+                    "Error in WebSocket on_close for %s", ws.path
                 )
