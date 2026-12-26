@@ -4,7 +4,7 @@ from .handlers import Handler, StaticHandler
 from .models import Headers, HTTPError, Request, Response
 from .runner import load_app, run_dev
 from .server import App
-from .testing import TestClient, TestResponse
+from .testing import TestClient, TestResponse, TestWebSocketClient
 from .websockets import ANY_ORIGIN, WebSocket, WebSocketClosed, WebSocketHandler
 
 
@@ -22,6 +22,7 @@ __all__ = [
     "StaticHandler",
     "TestClient",
     "TestResponse",
+    "TestWebSocketClient",
     "WebSocket",
     "WebSocketClosed",
     "WebSocketHandler",
