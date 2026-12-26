@@ -299,11 +299,25 @@ class App:
     def _track_ws(self, ws: WebSocket) -> None:
         with self._ws_lock:
             self._active_websockets.add(ws)
+            count = len(self._active_websockets)
+        self.log.info(
+            "WebSocket connected %s %s (%d active)",
+            ws.client_ip,
+            ws.path,
+            count,
+        )
 
     def _untrack_ws(self, ws: WebSocket) -> None:
         with self._ws_lock:
             self._active_websockets.discard(ws)
+            count = len(self._active_websockets)
             self._ws_idle.notify_all()
+        self.log.info(
+            "WebSocket disconnected %s %s (%d active)",
+            ws.client_ip,
+            ws.path,
+            count,
+        )
 
     def _close_active_websockets(self, timeout: float = 3.0) -> None:
         """Close active WebSockets and wait (bounded) for their `on_close`."""
