@@ -403,7 +403,12 @@ class _AppRequestHandler(StreamRequestHandler):
             self._send_response(error.to_response(), "GET", keep_alive=False)
             return False
 
-        if request.headers.get("Upgrade", "").lower() == "websocket":
+        upgrade_tokens = {
+            token.strip().lower()
+            for val in request.headers.get_all("Upgrade")
+            for token in val.split(",")
+        }
+        if "websocket" in upgrade_tokens:
             self._handle_websocket_upgrade(request, remaining_body_bytes())
             return False
 

@@ -193,6 +193,17 @@ class TestWebSockets(unittest.TestCase):
         self.assertEqual(headers["sec-websocket-accept"], expected)
         self.assertEqual(headers["sec-websocket-protocol"], "chat")
 
+        sock = socket.create_connection((self.host, self.port), timeout=1.0)
+        rfile = sock.makefile("rb")
+        self.addCleanup(sock.close)
+        self.addCleanup(rfile.close)
+        sock.sendall(
+            b"GET /ws/a HTTP/1.1\r\nHost: x\r\nUpgrade: foo, websocket\r\n"
+            b"Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+            b"Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        self.assertEqual(_read_http_head(rfile)[0], 101)
+
         self.assertEqual(self._connect("/ws/a?deny=1")[2], 403)
         self.assertEqual(self._connect("/ws/a?crash_in_connect=1")[2], 500)
         self.assertEqual(self._connect("/missing")[2], 404)
