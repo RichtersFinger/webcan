@@ -69,9 +69,11 @@ def _is_valid_wire_close_code(code: int) -> bool:
 
 def _unmask(payload: bytes, mask: bytes) -> bytes:
     """XOR-unmask `payload` with 4-byte `mask`."""
-    if not payload:
+    n = len(payload)
+    if not n:
         return b""
-    return bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+    key = int.from_bytes((mask * (n // 4 + 1))[:n], "big")
+    return (int.from_bytes(payload, "big") ^ key).to_bytes(n, "big")
 
 
 class WebSocket:
