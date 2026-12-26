@@ -8,10 +8,11 @@ import struct
 import socket
 import threading
 import unittest
+from unittest import mock
 
 from ..models import HTTPError
 from ..server import App, _AppRequestHandler, _Server
-from ..websockets import WebSocket, WebSocketHandler
+from ..websockets import WebSocket, WebSocketClosed, WebSocketHandler
 
 
 _LOGGER = logging.getLogger("webcan.ws")
@@ -86,12 +87,18 @@ class _EchoSocket(WebSocketHandler):
     def __init__(self) -> None:
         self.closed: list[tuple[int, str]] = []
         self.closed_event = threading.Event()
+        self.connected_event = threading.Event()
+        self.last_ws: WebSocket | None = None
 
     def on_connect(self, ws: WebSocket) -> None:
         if ws.query.get("deny") == "1":
             raise HTTPError(403, "Forbidden")
+        if ws.query.get("crash_in_connect") == "1":
+            raise RuntimeError("boom")
         proto = "chat" if "chat" in ws.subprotocols else None
         ws.accept(subprotocol=proto)
+        self.last_ws = ws
+        self.connected_event.set()
         if ws.query.get("fail_after_accept") == "1":
             raise HTTPError(500, "Late failure")
         ws.send_text(f"joined:{ws.path_params['room']}")
@@ -101,6 +108,8 @@ class _EchoSocket(WebSocketHandler):
             if message == "quit":
                 ws.close(1000, "done")
                 return
+            if message == "crash":
+                raise RuntimeError("boom")
             ws.send_text(message.upper())
         else:
             ws.send_bytes(message)
@@ -185,13 +194,16 @@ class TestWebSockets(unittest.TestCase):
         self.assertEqual(headers["sec-websocket-protocol"], "chat")
 
         self.assertEqual(self._connect("/ws/a?deny=1")[2], 403)
+        self.assertEqual(self._connect("/ws/a?crash_in_connect=1")[2], 500)
         self.assertEqual(self._connect("/missing")[2], 404)
 
-        _, rfile, status, _, _ = self._connect("/ws/a?fail_after_accept=1")
+        sock, rfile, status, _, _ = self._connect("/ws/a?fail_after_accept=1")
         self.assertEqual(status, 101)
         _, opcode, payload = _read_server_frame(rfile)
         self.assertEqual(opcode, 0x8)
         self.assertEqual(struct.unpack("!H", payload[:2])[0], 1011)
+        rfile.close()
+        sock.close()
         self.assertEqual(self._connect("/ws/a", method="POST")[2], 400)
         self.assertEqual(
             self._connect(
@@ -238,9 +250,9 @@ class TestWebSockets(unittest.TestCase):
         self.assertEqual(headers["sec-websocket-version"], "13")
 
     def test_origin_check(self):
-        """`allowed_origins` rejects missing, ambiguous, or mismatched Origin
-        with 403 even when `on_connect` is overridden."""
-        self.assertEqual(self._connect("/ws-origin")[2], 403)
+        """`allowed_origins` rejects ambiguous, mismatched, or opaque Origin with
+        403, normalizes origins, and admits non-browser clients."""
+        self.assertEqual(self._connect("/ws-origin")[2], 101)
         self.assertEqual(
             self._connect(
                 "/ws-origin",
@@ -251,12 +263,38 @@ class TestWebSockets(unittest.TestCase):
             )[2],
             403,
         )
+        for origin, expected in (
+            ("https://example.com", 101),
+            ("https://EXAMPLE.com:443", 101),
+            ("https://example.co", 403),
+            ("null", 403),
+        ):
+            with self.subTest(origin=origin):
+                self.assertEqual(
+                    self._connect(
+                        "/ws-origin", extra_headers=[f"Origin: {origin}"]
+                    )[2],
+                    expected,
+                )
+
+    def test_default_policy_is_same_origin(self):
+        """Without `allowed_origins`, only an Origin matching Host is accepted."""
+        same = f"Origin: http://{self.host}:{self.port}"
+        self.assertEqual(self._connect("/ws/a", extra_headers=[same])[2], 101)
         self.assertEqual(
-            self._connect(
-                "/ws-origin", extra_headers=["Origin: https://example.com"]
-            )[2],
-            101,
+            self._connect("/ws/a", extra_headers=["Origin: https://evil.com"])[2],
+            403,
         )
+
+    def test_single_string_allowed_origins_rejected(self):
+        """A bare string (missing tuple comma) fails at registration."""
+
+        class Bad(WebSocketHandler):
+            path = "/bad"
+            allowed_origins = ("https://example.com")  # missing comma
+
+        with self.assertRaises(ValueError):
+            App().register_ws(None, Bad())
 
     def test_text_binary_fragmentation_and_interleaved_ping(self):
         """Echoes text/binary, reassembles fragments, and answers Ping."""
@@ -280,6 +318,21 @@ class TestWebSockets(unittest.TestCase):
         self.assertEqual(struct.unpack("!H", payload[:2])[0], 1000)
         self.assertTrue(self.echo.closed_event.wait(timeout=1.0))
         self.assertEqual(self.echo.closed[-1], (1000, "bye"))
+
+    def test_linger_delivers_close_code_despite_unread_payload(self):
+        """Lingering half-close lets client read 1009 even with unread bytes."""
+        sock, rfile, status, _, _ = self._connect("/ws/linger")
+        self.assertEqual(status, 101)
+        _read_server_frame(rfile)
+
+        sock.sendall(_ws_frame(0x2, b"x" * 200))
+        _, opcode, payload = _read_server_frame(rfile)
+        self.assertEqual(opcode, 0x8)
+        self.assertEqual(struct.unpack("!H", payload[:2])[0], 1009)
+        rfile.close()
+        sock.close()
+        self.assertTrue(self.echo.closed_event.wait(timeout=1.0))
+        self.assertEqual(self.echo.closed[-1][:1], (1009,))
 
     def test_protocol_errors_close_with_expected_codes(self):
         """Unmasked frames, RSV bits, invalid UTF-8, and oversized payloads
@@ -307,6 +360,8 @@ class TestWebSockets(unittest.TestCase):
                 _, opcode, payload = _read_server_frame(rfile)
                 self.assertEqual(opcode, 0x8)
                 self.assertEqual(struct.unpack("!H", payload[:2])[0], expected_code)
+                rfile.close()
+                sock.close()
 
     def test_server_shutdown_closes_active_websockets(self):
         """`_close_active_websockets` sends 1001 and unblocks handler threads."""
@@ -319,6 +374,7 @@ class TestWebSockets(unittest.TestCase):
         self.assertEqual(opcode, 0x8)
         self.assertEqual(struct.unpack("!H", payload[:2])[0], 1001)
         self.assertTrue(self.echo.closed_event.wait(timeout=1.0))
+        self.assertEqual(self.echo.closed[-1], (1001, "Server shutting down"))
 
     def test_local_close_stops_message_delivery(self):
         """After `ws.close()`, further data frames are ignored until peer Close."""
@@ -335,3 +391,89 @@ class TestWebSockets(unittest.TestCase):
         sock.sendall(_ws_frame(0x8, struct.pack("!H", 1000) + b"ack"))
         self.assertTrue(self.echo.closed_event.wait(timeout=1.0))
         self.assertEqual(self.echo.closed[-1], (1000, "ack"))
+
+    def test_on_message_crash_reports_1011_to_on_close(self):
+        """Unhandled `on_message` errors send 1011 and pass (1011, ...) to `on_close`."""
+        sock, rfile, status, _, _ = self._connect("/ws/crash-msg")
+        self.assertEqual(status, 101)
+        _read_server_frame(rfile)
+
+        sock.sendall(_ws_frame(0x1, b"crash"))
+        _, opcode, payload = _read_server_frame(rfile)
+        self.assertEqual(opcode, 0x8)
+        self.assertEqual(struct.unpack("!H", payload[:2])[0], 1011)
+        rfile.close()
+        sock.close()
+        self.assertTrue(self.echo.closed_event.wait(timeout=1.0))
+        self.assertEqual(self.echo.closed[-1], (1011, "Internal server error"))
+
+    def test_empty_peer_close_preserves_1005_in_on_close(self):
+        """An empty Close frame replies with 1000 but reports 1005 to `on_close`."""
+        sock, rfile, status, _, _ = self._connect("/ws/empty-close")
+        self.assertEqual(status, 101)
+        _read_server_frame(rfile)
+
+        sock.sendall(_ws_frame(0x8, b""))
+        _, opcode, payload = _read_server_frame(rfile)
+        self.assertEqual(opcode, 0x8)
+        self.assertEqual(struct.unpack("!H", payload[:2])[0], 1000)
+        self.assertTrue(self.echo.closed_event.wait(timeout=1.0))
+        self.assertEqual(self.echo.closed[-1], (1005, ""))
+
+    def test_send_on_dropped_socket_raises_websocket_closed(self):
+        """I/O errors during send raise `WebSocketClosed`, mark `closed`, and wake reader."""
+        _, rfile, status, _, _ = self._connect("/ws/drop")
+        self.assertEqual(status, 101)
+        _read_server_frame(rfile)
+        self.assertTrue(self.echo.connected_event.wait(timeout=1.0))
+        ws = self.echo.last_ws
+        assert ws is not None
+        self.assertFalse(ws.closed)
+
+        with mock.patch.object(
+            ws._wfile, "write", side_effect=BrokenPipeError("broken")
+        ):
+            with self.assertRaises(WebSocketClosed):
+                ws.send_text("hello")
+
+        self.assertTrue(ws.closed)
+        ws.send_text("ignored")
+        self.assertTrue(self.echo.closed_event.wait(timeout=1.0))
+        self.assertEqual(self.echo.closed[-1], (1006, ""))
+
+    def test_non_forced_close_from_other_thread_aborts_unresponsive_peer(self):
+        """A non-forced `close()` from another thread unblocks `recv()` via watchdog."""
+        _, rfile, status, _, _ = self._connect("/ws/hang")
+        self.assertEqual(status, 101)
+        _read_server_frame(rfile)
+        self.assertTrue(self.echo.connected_event.wait(timeout=1.0))
+        ws = self.echo.last_ws
+        assert ws is not None
+
+        orig_timer = threading.Timer
+        with mock.patch(
+            "webcan.websockets.threading.Timer",
+            side_effect=lambda _delay, fn: orig_timer(0.05, fn),
+        ):
+            ws.close(1000, "bye")
+
+        _, opcode, payload = _read_server_frame(rfile)
+        self.assertEqual(opcode, 0x8)
+        self.assertEqual(struct.unpack("!H", payload[:2])[0], 1000)
+        self.assertTrue(self.echo.closed_event.wait(timeout=1.0))
+        self.assertEqual(self.echo.closed[-1], (1000, "bye"))
+
+    def test_linger_delivers_close_code_despite_unread_payload(self):
+        """Lingering half-close lets client read 1009 even with unread bytes."""
+        sock, rfile, status, _, _ = self._connect("/ws/linger")
+        self.assertEqual(status, 101)
+        _read_server_frame(rfile)
+
+        sock.sendall(_ws_frame(0x2, b"x" * 200))
+        _, opcode, payload = _read_server_frame(rfile)
+        self.assertEqual(opcode, 0x8)
+        self.assertEqual(struct.unpack("!H", payload[:2])[0], 1009)
+        rfile.close()
+        sock.close()
+        self.assertTrue(self.echo.closed_event.wait(timeout=1.0))
+        self.assertEqual(self.echo.closed[-1][:1], (1009,))

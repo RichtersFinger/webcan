@@ -35,6 +35,7 @@ from webcan import (
     Request,
     Response,
     WebSocket,
+    WebSocketClosed,
     WebSocketHandler,
     run_dev,
 )
@@ -49,12 +50,19 @@ SUBSCRIBERS_LOCK = threading.Lock()
 
 
 def notify_users(event: str, user: dict[str, str]) -> None:
-    """Broadcast a user-change event to all connected WebSocket clients."""
+    """Broadcast a user-change event to all connected WebSocket clients.
+
+    Runs synchronously in the calling request thread; offload to a background
+    thread if slow clients must not delay HTTP responses.
+    """
     payload = json.dumps({"event": event, "user": user})
     with SUBSCRIBERS_LOCK:
         clients = list(SUBSCRIBERS)
     for ws in clients:
-        ws.send_text(payload)
+        try:
+            ws.send_text(payload)
+        except WebSocketClosed:
+            pass  # reader thread will run on_close and unsubscribe
 
 
 class UserListHandler(Handler):

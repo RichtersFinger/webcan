@@ -7,6 +7,7 @@ import binascii
 import hashlib
 import logging
 import re
+import signal
 import threading
 from collections.abc import Callable
 from http import HTTPStatus
@@ -19,7 +20,12 @@ import time
 from .handlers import Handler, StaticHandler
 from .models import Headers, HTTPError, Request, Response
 from .routing import Router
-from .websockets import WebSocket, WebSocketHandler, serve_websocket
+from .websockets import (
+    WebSocket,
+    WebSocketHandler,
+    _validate_allowed_origins,
+    serve_websocket,
+)
 
 
 _BODYLESS_STATUSES = {204, 304}
@@ -102,6 +108,7 @@ class App:
         self._router = Router()
         self._ws_router = Router()
         self._ws_lock = threading.Lock()
+        self._ws_idle = threading.Condition(self._ws_lock)
         self._active_websockets: set[WebSocket] = set()
 
     def set_on_startup(self, callback: Callable[["App"], None]) -> None:
@@ -170,9 +177,11 @@ class App:
             `path` template (must start with '/'; defaults to `None`).
         :param handler: WebSocket handler instance with a `path` template.
         :raises ValueError: If `handler.path` is missing, `url_prefix` does not
-            start with '/', or the path is already registered.
+            start with '/', the path is already registered, or
+            `allowed_origins` is malformed.
         """
         template = self._resolve_template(url_prefix, handler)
+        _validate_allowed_origins(handler)
         self._ws_router.add("GET", template, handler)
 
     def serve_static(self, url_prefix: str, target: Path) -> None:
@@ -256,25 +265,36 @@ class App:
             property."""
             app: App = self
 
-        with _Server((host, port), BoundRequestHandler) as server:
-            self._on_startup(self)
-            self.log.info("Serving on http://%s:%d", host, port)
-            try:
-                server.serve_forever()
-            except KeyboardInterrupt:
-                self.log.warning("Shutting down (Ctrl-C again to force)")
-            finally:
+        def _on_sigterm(_signum: int, _frame: object) -> None:
+            raise KeyboardInterrupt
+
+        previous = None
+        if threading.current_thread() is threading.main_thread():
+            previous = signal.signal(signal.SIGTERM, _on_sigterm)
+
+        try:
+            with _Server((host, port), BoundRequestHandler) as server:
+                self._on_startup(self)
+                self.log.info("Serving on http://%s:%d", host, port)
                 try:
-                    self._close_active_websockets()
-                    server.shutdown()
+                    server.serve_forever()
                 except KeyboardInterrupt:
-                    self.log.warning("Forced shutdown")
+                    self.log.warning("Shutting down (Ctrl-C again to force)")
                 finally:
                     try:
-                        self._on_shutdown(self)
-                    # pylint: disable=broad-exception-caught
-                    except Exception:
-                        self.error_log.exception("Shutdown callback failed")
+                        self._close_active_websockets()
+                        server.shutdown()
+                    except KeyboardInterrupt:
+                        self.log.warning("Forced shutdown")
+                    finally:
+                        try:
+                            self._on_shutdown(self)
+                        # pylint: disable=broad-exception-caught
+                        except Exception:
+                            self.error_log.exception("Shutdown callback failed")
+        finally:
+            if previous is not None:
+                signal.signal(signal.SIGTERM, previous)
 
     def _track_ws(self, ws: WebSocket) -> None:
         with self._ws_lock:
@@ -283,9 +303,10 @@ class App:
     def _untrack_ws(self, ws: WebSocket) -> None:
         with self._ws_lock:
             self._active_websockets.discard(ws)
+            self._ws_idle.notify_all()
 
-    def _close_active_websockets(self) -> None:
-        """Close active WebSockets so threaded server shutdown does not hang."""
+    def _close_active_websockets(self, timeout: float = 3.0) -> None:
+        """Close active WebSockets and wait (bounded) for their `on_close`."""
         with self._ws_lock:
             sockets = list(self._active_websockets)
         for ws in sockets:
@@ -294,6 +315,14 @@ class App:
             # pylint: disable=broad-exception-caught
             except Exception:
                 pass
+        with self._ws_lock:
+            if not self._ws_idle.wait_for(
+                lambda: not self._active_websockets, timeout
+            ):
+                self.log.warning(
+                    "%d WebSocket(s) did not finish on_close in time",
+                    len(self._active_websockets),
+                )
 
     def _handle(self, request: Request) -> Response:
         resolution = self._router.resolve(request.path)

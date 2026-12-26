@@ -7,7 +7,9 @@ import logging
 import socket
 import struct
 import threading
-from typing import BinaryIO
+from collections.abc import Collection
+from typing import BinaryIO, Literal
+from urllib.parse import urlsplit
 
 from .models import Headers, HTTPError, Request
 
@@ -24,6 +26,11 @@ _CONTROL_OPCODES = {_OP_CLOSE, _OP_PING, _OP_PONG}
 
 _MAX_CONTROL_PAYLOAD = 125
 _MAX_MESSAGE_BYTES = 10 * 1024 * 1024
+
+ANY_ORIGIN = "*"
+"""`allowed_origins` value that disables the Origin check entirely."""
+
+_DEFAULT_PORTS = {"http": 80, "https": 443}
 
 # Close codes defined for wire use per RFC 6455 section 7.4.1 / IANA.
 _VALID_PROTOCOL_CLOSE_CODES = {
@@ -49,6 +56,10 @@ class _ProtocolError(Exception):
         self.code = code
         self.reason = reason
         super().__init__(reason)
+
+
+class WebSocketClosed(Exception):
+    """Raised when sending on a WebSocket whose connection is gone."""
 
 
 def _is_valid_wire_close_code(code: int) -> bool:
@@ -140,6 +151,11 @@ class WebSocket:
         """Whether `101 Switching Protocols` has been sent."""
         return self._accepted
 
+    @property
+    def closed(self) -> bool:
+        """Whether the connection is closing or closed."""
+        return self._close_sent or self._closed
+
     def accept(self, subprotocol: str | None = None) -> None:
         """Send `101 Switching Protocols` to complete the WebSocket handshake."""
         with self._write_lock:
@@ -164,11 +180,17 @@ class WebSocket:
             self._accepted = True
 
     def send_text(self, text: str) -> None:
-        """Send a UTF-8 text message."""
+        """Send a UTF-8 text message synchronously (blocks until flushed).
+
+        :raises WebSocketClosed: If the underlying socket write fails.
+        """
         self._send_frame(_OP_TEXT, text.encode("utf-8"))
 
     def send_bytes(self, data: bytes) -> None:
-        """Send a binary message."""
+        """Send a binary message synchronously (blocks until flushed).
+
+        :raises WebSocketClosed: If the underlying socket write fails.
+        """
         self._send_frame(_OP_BINARY, data)
 
     def ping(self, data: bytes = b"") -> None:
@@ -206,25 +228,47 @@ class WebSocket:
             try:
                 if self._accepted and not self._close_sent and not self._closed:
                     self._close_sent = True
+                    if self.close_code == 1005:
+                        # Locally initiated close: report what we sent.
+                        self.close_code, self.close_reason = code, reason
                     try:
                         self._write_frame_unlocked(_OP_CLOSE, payload)
                     except OSError:
                         pass
                     if not force:
-                        # Bound how long recv() waits for the peer's Close frame.
-                        try:
-                            self._connection.settimeout(5.0)
-                        except OSError:
-                            pass
+                        # Bound the wait for the peer's Close from *any* thread.
+                        timer = threading.Timer(5.0, self._abort)
+                        timer.daemon = True
+                        timer.start()
             finally:
                 self._write_lock.release()
 
         if force:
-            self._closed = True
-            try:
-                self._connection.shutdown(socket.SHUT_RDWR)
-            except OSError:
+            self._abort()
+
+    def _abort(self) -> None:
+        self._closed = True
+        try:
+            self._connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def _linger(self, timeout: float = 2.0) -> None:
+        """Half-close and drain so the peer receives our Close frame (no RST)."""
+        try:
+            self._connection.shutdown(socket.SHUT_WR)
+        except OSError:
+            return
+        timer = threading.Timer(timeout, self._abort)
+        timer.daemon = True
+        timer.start()
+        try:
+            while self._rfile.read1(65536):
                 pass
+        except (OSError, ValueError):
+            pass
+        finally:
+            timer.cancel()
 
     def recv(self) -> str | bytes | None:
         """Receive the next complete text/binary message, or `None` on close."""
@@ -239,10 +283,10 @@ class WebSocket:
                     self.pong(payload)
                 elif opcode == _OP_CLOSE:
                     code, reason = self._parse_close_payload(payload)
-                    self.close_code = code
-                    self.close_reason = reason
                     if not self._close_sent:
                         self.close(code if code != 1005 else 1000, reason)
+                    self.close_code = code
+                    self.close_reason = reason
                     return None
                 # Pong frames are ignored; control frames may interleave fragments.
                 continue
@@ -279,7 +323,13 @@ class WebSocket:
                 raise RuntimeError("WebSocket must be accepted before sending")
             if self._close_sent or self._closed:
                 return
-            self._write_frame_unlocked(opcode, payload)
+            try:
+                self._write_frame_unlocked(opcode, payload)
+            except OSError as e:
+                self._abort()
+                raise WebSocketClosed(
+                    f"Connection to {self.client_ip} lost"
+                ) from e
 
     def _write_frame_unlocked(self, opcode: int, payload: bytes) -> None:
         """Encode and flush a single unmasked server-to-client frame."""
@@ -360,7 +410,16 @@ class WebSocketHandler(abc.ABC):
 
     path: str
     max_message_bytes: int = _MAX_MESSAGE_BYTES
-    allowed_origins: set[str] | tuple[str, ...] | None = None
+    allowed_origins: Collection[str] | Literal["*"] | None = None
+    """Browser origins allowed to connect:
+
+    - `None` (default): same-origin only, i.e. `Origin` must match `Host`
+    - a collection like `("https://example.com",)`: exactly these origins
+    - `ANY_ORIGIN` (`"*"`): no check (only for public, cookie-free endpoints)
+
+    Requests without an `Origin` header (non-browser clients) are always
+    allowed; browsers always send it on WebSocket handshakes.
+    """
 
     def on_connect(self, ws: WebSocket) -> None:
         """Validate upgrade request and accept the connection.
@@ -376,6 +435,63 @@ class WebSocketHandler(abc.ABC):
         """Called once when the WebSocket connection closes."""
 
 
+def _normalize_origin(origin: str) -> str:
+    """Return `origin` as lowercase `scheme://host[:port]` without default port.
+
+    :raises ValueError: If `origin` is not an http(s) origin (e.g. `"null"`).
+    """
+    split = urlsplit(origin.strip().lower())
+    if (
+        split.scheme not in _DEFAULT_PORTS
+        or not split.hostname
+        or split.username is not None
+        or split.path.strip("/")
+        or split.query
+        or split.fragment
+    ):
+        raise ValueError(f"Invalid origin {origin!r}")
+    netloc = split.netloc
+    if split.port == _DEFAULT_PORTS[split.scheme]:
+        netloc = netloc.rsplit(":", 1)[0]
+    return f"{split.scheme}://{netloc}"
+
+
+def _validate_allowed_origins(handler: WebSocketHandler) -> None:
+    """Fail fast on misconfigured `allowed_origins` and normalize entries."""
+    allowed = handler.allowed_origins
+    if allowed is None or allowed == ANY_ORIGIN:
+        return
+    if isinstance(allowed, str):
+        raise ValueError(
+            f"{type(handler).__name__}.allowed_origins must be a collection "
+            f"such as ({allowed!r},), not a single string"
+        )
+    handler.allowed_origins = frozenset(_normalize_origin(o) for o in allowed)
+
+
+def _origin_allowed(
+    ws: WebSocket, allowed: Collection[str] | str | None
+) -> bool:
+    """Check the handshake's `Origin` against the handler's policy."""
+    origins = ws.headers.get_all("Origin")
+    if not origins:
+        return True  # not a browser; cross-site hijacking requires one
+    if len(origins) != 1:
+        return False
+    if allowed == ANY_ORIGIN:
+        return True
+    try:
+        origin = _normalize_origin(origins[0])
+        if allowed is None:
+            scheme = origin.split("://", 1)[0]
+            return origin == _normalize_origin(
+                f"{scheme}://{ws.headers.get('Host', '')}"
+            )
+    except ValueError:
+        return False  # e.g. "null" from sandboxed iframes or file:// pages
+    return origin in allowed
+
+
 def serve_websocket(
     error_log: logging.Logger,
     ws: WebSocket,
@@ -383,23 +499,33 @@ def serve_websocket(
 ) -> None:
     """Run the WebSocket lifecycle for an upgraded connection."""
     try:
-        if handler.allowed_origins is not None:
-            origins = ws.headers.get_all("Origin")
-            if len(origins) != 1 or origins[0] not in handler.allowed_origins:
-                raise HTTPError(403, "Origin not allowed")
+        if not _origin_allowed(ws, handler.allowed_origins):
+            error_log.warning(
+                "Rejected WebSocket from origin %r for %s (Host %r, allowed: %s)",
+                ws.headers.get("Origin"),
+                ws.path,
+                ws.headers.get("Host"),
+                "same-origin"
+                if handler.allowed_origins is None
+                else sorted(handler.allowed_origins),
+            )
+            raise HTTPError(403, "Origin not allowed")
         try:
             handler.on_connect(ws)
-        except HTTPError as error:
+        # pylint: disable=broad-exception-caught
+        except Exception as error:
             if not ws.accepted:
-                raise
+                if isinstance(error, HTTPError):
+                    raise  # intentional rejection
+                error_log.exception(
+                    "Unhandled error in WebSocket on_connect for %s", ws.path
+                )
+                raise HTTPError(500) from error
             error_log.exception(
-                "HTTPError after WebSocket accept for %s: %s",
-                ws.path,
-                error,
+                "Error after WebSocket accept for %s: %s", ws.path, error
             )
-            ws.close_code = 1011
-            ws.close_reason = "Internal server error"
-            ws.close(ws.close_code, ws.close_reason)
+            ws.close(1011, "Internal server error")
+            ws._linger()
             return
         if not ws.accepted:
             ws.accept()
@@ -418,12 +544,14 @@ def serve_websocket(
                     error,
                 )
                 ws.close(1011, "Internal server error")
+                ws._linger()
                 break
     except _ProtocolError as error:
         ws.close_code = error.code
         ws.close_reason = error.reason
         ws.close(error.code, error.reason)
-    except (EOFError, OSError):
+        ws._linger()
+    except (EOFError, OSError, WebSocketClosed):
         if ws.close_code == 1005:
             ws.close_code = 1006
     finally:
