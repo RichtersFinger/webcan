@@ -8,6 +8,7 @@ import hashlib
 import logging
 import re
 import signal
+import socket
 import threading
 from collections.abc import Callable
 from http import HTTPStatus
@@ -62,6 +63,12 @@ _HEADER_VALUE_RE = re.compile(r"[^\x00-\x08\x0a-\x1f\x7f]*")
 
 _MAX_DRAIN = 64 * 1024
 """Max unread request-body bytes drained to keep a connection alive."""
+
+
+_WS_KEEPALIVE_IDLE = 60
+_WS_KEEPALIVE_INTERVAL = 15
+_WS_KEEPALIVE_COUNT = 4
+"""TCP keepalive settings (seconds / probe count) for idle WebSockets."""
 
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -465,6 +472,21 @@ class _AppRequestHandler(StreamRequestHandler):
 
         # Clear HTTP read timeout so idle WebSocket connections do not drop.
         self.connection.settimeout(None)
+        try:
+            self.connection.setsockopt(
+                socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1
+            )
+            for name, value in (
+                ("TCP_KEEPIDLE", _WS_KEEPALIVE_IDLE),
+                ("TCP_KEEPINTVL", _WS_KEEPALIVE_INTERVAL),
+                ("TCP_KEEPCNT", _WS_KEEPALIVE_COUNT),
+            ):
+                if hasattr(socket, name):
+                    self.connection.setsockopt(
+                        socket.IPPROTO_TCP, getattr(socket, name), value
+                    )
+        except OSError:
+            pass
         ws = WebSocket(
             request=request,
             accept_key=accept_key,
