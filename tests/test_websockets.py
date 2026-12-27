@@ -452,7 +452,8 @@ class TestWebSockets(unittest.TestCase):
                 ws.send_text("hello")
 
         self.assertTrue(ws.closed)
-        ws.send_text("ignored")
+        with self.assertRaises(WebSocketClosed):
+            ws.send_text("still closed")
         self.assertTrue(self.echo.closed_event.wait(timeout=1.0))
         self.assertEqual(self.echo.closed[-1], (1006, ""))
 

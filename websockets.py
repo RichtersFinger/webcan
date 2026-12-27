@@ -287,7 +287,8 @@ class WebSocket:
 
             if opcode in _CONTROL_OPCODES:
                 if opcode == _OP_PING:
-                    self.pong(payload)
+                    if not self.closed:
+                        self.pong(payload)
                 elif opcode == _OP_CLOSE:
                     code, reason = self._parse_close_payload(payload)
                     if not self._close_sent:
@@ -329,7 +330,7 @@ class WebSocket:
             if not self._accepted:
                 raise RuntimeError("WebSocket must be accepted before sending")
             if self._close_sent or self._closed:
-                return
+                raise WebSocketClosed("WebSocket is closed")
             try:
                 self._write_frame_unlocked(opcode, payload)
             except OSError as e:

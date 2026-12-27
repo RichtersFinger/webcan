@@ -12,6 +12,7 @@ from .models import Headers, HTTPError, Request
 from .server import App
 from .websockets import (
     WebSocket,
+    WebSocketClosed,
     WebSocketHandler,
     _origin_allowed,
 )
@@ -76,7 +77,7 @@ class TestWebSocketClient(WebSocket):
         if not self._accepted:
             raise RuntimeError("WebSocket must be accepted before sending")
         if self.closed:
-            return
+            raise WebSocketClosed("WebSocket is closed")
         self._outgoing.append(text)
 
     def send_bytes(self, data: bytes) -> None:
@@ -84,7 +85,7 @@ class TestWebSocketClient(WebSocket):
         if not self._accepted:
             raise RuntimeError("WebSocket must be accepted before sending")
         if self.closed:
-            return
+            raise WebSocketClosed("WebSocket is closed")
         self._outgoing.append(data)
 
     def ping(self, data: bytes = b"") -> None:
