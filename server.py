@@ -535,7 +535,10 @@ class _AppRequestHandler(StreamRequestHandler):
             ord(c) < 0x20 or ord(c) == 0x7F for c in (target + unquote(target))
         ):
             raise HTTPError(400, "Invalid request target")
-        split = urlsplit(target)
+        try:
+            split = urlsplit(target)
+        except ValueError as e:
+            raise HTTPError(400, "Invalid request target") from e
         request = Request(
             method=method,
             path=split.path,
