@@ -105,7 +105,13 @@ class TestWebSocketClient(WebSocket):
         self, code: int = 1000, reason: str = "", *, force: bool = False
     ) -> None:
         """Close the in-process WebSocket and invoke `handler.on_close` once."""
-        if not self._accepted or self._close_sent or self._closed:
+        if not self._accepted:
+            if force:
+                return
+            raise RuntimeError(
+                "WebSocket is not accepted; raise HTTPError to reject it"
+            )
+        if self._close_sent or self._closed:
             return
         self._close_sent = True
         if self.close_code == 1005:

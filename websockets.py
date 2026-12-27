@@ -211,6 +211,10 @@ class WebSocket:
         self, code: int = 1000, reason: str = "", *, force: bool = False
     ) -> None:
         """Send a Close frame if not already sent, and optionally abort socket."""
+        if not self._accepted and not force:
+            raise RuntimeError(
+                "WebSocket is not accepted; raise HTTPError to reject it"
+            )
         payload = b""
         if _is_valid_wire_close_code(code):
             reason_bytes = reason.encode("utf-8")

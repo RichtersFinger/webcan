@@ -95,6 +95,9 @@ class _EchoSocket(WebSocketHandler):
             raise HTTPError(403, "Forbidden")
         if ws.query.get("crash_in_connect") == "1":
             raise RuntimeError("boom")
+        if ws.query.get("close_before_accept") == "1":
+            ws.close(1008, "Unauthorized")
+            return
         proto = "chat" if "chat" in ws.subprotocols else None
         ws.accept(subprotocol=proto)
         self.last_ws = ws
@@ -206,6 +209,7 @@ class TestWebSockets(unittest.TestCase):
 
         self.assertEqual(self._connect("/ws/a?deny=1")[2], 403)
         self.assertEqual(self._connect("/ws/a?crash_in_connect=1")[2], 500)
+        self.assertEqual(self._connect("/ws/a?close_before_accept=1")[2], 500)
         self.assertEqual(self._connect("/missing")[2], 404)
 
         sock, rfile, status, _, _ = self._connect("/ws/a?fail_after_accept=1")
