@@ -26,6 +26,7 @@ _CONTROL_OPCODES = {_OP_CLOSE, _OP_PING, _OP_PONG}
 
 _MAX_CONTROL_PAYLOAD = 125
 _MAX_MESSAGE_BYTES = 10 * 1024 * 1024
+_WRITE_TIMEOUT = 10.0
 
 ANY_ORIGIN = "*"
 """`allowed_origins` value that disables the Origin check entirely."""
@@ -348,8 +349,14 @@ class WebSocket:
         else:
             header = struct.pack("!BBQ", first_byte, 127, length)
 
-        self._wfile.write(header + payload)
-        self._wfile.flush()
+        timer = threading.Timer(_WRITE_TIMEOUT, self._abort)
+        timer.daemon = True
+        timer.start()
+        try:
+            self._wfile.write(header + payload)
+            self._wfile.flush()
+        finally:
+            timer.cancel()
 
     def _read_exact(self, count: int) -> bytes:
         if count == 0:
