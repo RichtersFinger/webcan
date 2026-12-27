@@ -525,6 +525,15 @@ def serve_websocket(
             raise HTTPError(403, "Origin not allowed")
         try:
             handler.on_connect(ws)
+        except WebSocketClosed as error:
+            if ws._closed:
+                raise  # handled below as 1006
+            error_log.exception("Unhandled WebSocketClosed in %s", ws.path)
+            if not ws.accepted:
+                raise HTTPError(500) from error
+            ws.close(1011, "Internal server error")
+            ws._linger()
+            return
         # pylint: disable=broad-exception-caught
         except Exception as error:
             if not ws.accepted:
@@ -549,6 +558,13 @@ def serve_websocket(
                 break
             try:
                 handler.on_message(ws, message)
+            except WebSocketClosed:
+                if ws._closed:
+                    raise  # handled below as 1006
+                error_log.exception("Unhandled WebSocketClosed in %s", ws.path)
+                ws.close(1011, "Internal server error")
+                ws._linger()
+                break
             # pylint: disable=broad-exception-caught
             except Exception as error:
                 error_log.exception(

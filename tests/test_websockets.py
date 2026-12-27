@@ -456,6 +456,22 @@ class TestWebSockets(unittest.TestCase):
         self.assertTrue(self.echo.closed_event.wait(timeout=1.0))
         self.assertEqual(self.echo.closed[-1], (1006, ""))
 
+    def test_send_failure_in_on_message_reports_1006(self):
+        """A `WebSocketClosed` on this socket inside `on_message` reports 1006."""
+        sock, rfile, status, _, _ = self._connect("/ws/send-fail")
+        self.assertEqual(status, 101)
+        _read_server_frame(rfile)
+        self.assertTrue(self.echo.connected_event.wait(timeout=1.0))
+        ws = self.echo.last_ws
+        assert ws is not None
+
+        with mock.patch.object(
+            ws._wfile, "write", side_effect=BrokenPipeError("broken")
+        ):
+            sock.sendall(_ws_frame(0x1, b"hello"))
+            self.assertTrue(self.echo.closed_event.wait(timeout=1.0))
+        self.assertEqual(self.echo.closed[-1], (1006, ""))
+
     def test_non_forced_close_from_other_thread_aborts_unresponsive_peer(self):
         """A non-forced `close()` from another thread unblocks `recv()` via watchdog."""
         _, rfile, status, _, _ = self._connect("/ws/hang")
