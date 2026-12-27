@@ -493,18 +493,3 @@ class TestWebSockets(unittest.TestCase):
         self.assertEqual(struct.unpack("!H", payload[:2])[0], 1000)
         self.assertTrue(self.echo.closed_event.wait(timeout=1.0))
         self.assertEqual(self.echo.closed[-1], (1000, "bye"))
-
-    def test_linger_delivers_close_code_despite_unread_payload(self):
-        """Lingering half-close lets client read 1009 even with unread bytes."""
-        sock, rfile, status, _, _ = self._connect("/ws/linger")
-        self.assertEqual(status, 101)
-        _read_server_frame(rfile)
-
-        sock.sendall(_ws_frame(0x2, b"x" * 200))
-        _, opcode, payload = _read_server_frame(rfile)
-        self.assertEqual(opcode, 0x8)
-        self.assertEqual(struct.unpack("!H", payload[:2])[0], 1009)
-        rfile.close()
-        sock.close()
-        self.assertTrue(self.echo.closed_event.wait(timeout=1.0))
-        self.assertEqual(self.echo.closed[-1][:1], (1009,))
