@@ -78,7 +78,16 @@ def _unmask(payload: bytes, mask: bytes) -> bytes:
 
 
 class WebSocket:
-    """Active RFC 6455 WebSocket connection."""
+    """Active RFC 6455 WebSocket connection passed to :class:`WebSocketHandler`.
+
+    Exposes upgrade request metadata (`path`, `path_params`, `query`,
+    `query_params`, `cookies`, `headers`, `client_ip`, `subprotocols`) and
+    connection state (`accepted`, `closed`, `close_code`, `close_reason`).
+
+    Sending (`send_text`, `send_bytes`, `ping`, `close`) is thread-safe and
+    writes synchronously (blocking until flushed or `_WRITE_TIMEOUT`). Sending
+    on a closed or broken connection raises :class:`WebSocketClosed`.
+    """
 
     def __init__(
         self,
@@ -420,7 +429,46 @@ class WebSocket:
 
 
 class WebSocketHandler(abc.ABC):
-    """Base class for WebSocket endpoints bound to a path template."""
+    """Base class for WebSocket endpoints bound to a path template.
+
+    Subclasses set `path` (e.g. `"/ws/{room}"`) and override any of:
+
+    - :meth:`on_connect`: Inspect headers/cookies/query; raise :class:`HTTPError`
+      *before* `ws.accept()` to reject. Calling `ws.accept()` is optional
+      (auto-accepted on return if not called).
+    - :meth:`on_message`: Handle incoming `str` (UTF-8 text frame) or `bytes`
+      (binary frame); check with `isinstance(...)`. Unhandled exceptions close
+      the socket with `1011`.
+    - :meth:`on_close`: Cleanup hook called once after disconnect.
+
+    By default `allowed_origins` enforces same-origin (`Origin` == `Host`) for
+    browsers; set `allowed_origins = ("https://app.example",)` or
+    `ANY_ORIGIN` to customize.
+
+    Example::
+
+        class ChatSocket(WebSocketHandler):
+            path = "/ws/{room}"
+
+            def on_connect(self, ws: WebSocket) -> None:
+                if "session" not in ws.cookies:
+                    raise HTTPError(401, "Unauthorized")
+                room = ws.path_params["room"]
+                ws.accept()
+                ws.send_text(f"joined:{room}")
+                SUBSCRIBERS.add(ws)
+
+            def on_message(self, ws: WebSocket, message: str | bytes) -> None:
+                if isinstance(message, str):
+                    ws.send_text(f"echo: {message}")
+                else:
+                    ws.send_bytes(message)
+
+            def on_close(self, ws: WebSocket, code: int, reason: str) -> None:
+                SUBSCRIBERS.discard(ws)
+
+        app.register_ws(None, ChatSocket())
+    """
 
     path: str
     max_message_bytes: int = _MAX_MESSAGE_BYTES

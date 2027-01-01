@@ -160,8 +160,16 @@ class TestWebSocketClient(WebSocket):
 
 
 class TestClient:
-    """Drives an :class:`App` through :meth:`App.dispatch` for fast,
+    """Drives an :class:`App` in-process without sockets for fast,
     deterministic tests.
+
+    Example::
+
+        client = TestClient(app)
+        resp = client.post("/users", json={"name": "Ada"})
+        with client.open_websocket("/ws/lobby") as ws:
+            ws.send("hello")
+            assert ws.receive() == "HELLO"
 
     :param app: The application under test.
     """

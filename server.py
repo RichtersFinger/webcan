@@ -83,6 +83,16 @@ class App:
     """A WebCan application including handler registration/routing, request
     dispatch and server start.
 
+    Example::
+
+        app = App()
+        app.register(None, UserHandler())            # HTTP route handler
+        app.register_ws(None, ChatSocket())          # WebSocket endpoint
+        app.serve_static("/", Path("index.html"))    # single static file
+        app.serve_static("/assets", Path("public"))  # static directory tree
+        app.fallback(NotFoundHandler())              # catch-all unmatched HTTP routes
+        app.run(host="127.0.0.1", port=8000)         # start server (or use run_dev)
+
     :param log: Logger for server lifecycle logging; defaults to 'webcan'
     :param access_log: Logger for server access logging; defaults to
         'webcan.access'
