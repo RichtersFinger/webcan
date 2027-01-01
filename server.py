@@ -2,8 +2,14 @@
 pipeline, and the threaded server.
 """
 
+import base64
+import binascii
+import hashlib
 import logging
 import re
+import signal
+import socket
+import threading
 from collections.abc import Callable
 from http import HTTPStatus
 from pathlib import Path
@@ -15,6 +21,12 @@ import time
 from .handlers import Handler, StaticHandler
 from .models import Headers, HTTPError, Request, Response
 from .routing import Router
+from .websockets import (
+    WebSocket,
+    WebSocketHandler,
+    _validate_allowed_origins,
+    serve_websocket,
+)
 
 
 _BODYLESS_STATUSES = {204, 304}
@@ -53,6 +65,16 @@ _MAX_DRAIN = 64 * 1024
 """Max unread request-body bytes drained to keep a connection alive."""
 
 
+_WS_KEEPALIVE_IDLE = 60
+_WS_KEEPALIVE_INTERVAL = 15
+_WS_KEEPALIVE_COUNT = 4
+"""TCP keepalive settings (seconds / probe count) for idle WebSockets."""
+
+
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+"""RFC 6455 magic GUID for Sec-WebSocket-Accept."""
+
+
 class _ConnectionClosed(Exception):
     """Raised internally when the client closes the connection cleanly."""
 
@@ -60,6 +82,16 @@ class _ConnectionClosed(Exception):
 class App:
     """A WebCan application including handler registration/routing, request
     dispatch and server start.
+
+    Example::
+
+        app = App()
+        app.register(None, UserHandler())            # HTTP route handler
+        app.register_ws(None, ChatSocket())          # WebSocket endpoint
+        app.serve_static("/", Path("index.html"))    # single static file
+        app.serve_static("/assets", Path("public"))  # static directory tree
+        app.fallback(NotFoundHandler())              # catch-all unmatched HTTP routes
+        app.run(host="127.0.0.1", port=8000)         # start server (or use run_dev)
 
     :param log: Logger for server lifecycle logging; defaults to 'webcan'
     :param access_log: Logger for server access logging; defaults to
@@ -91,6 +123,10 @@ class App:
             lambda _: None
         )
         self._router = Router()
+        self._ws_router = Router()
+        self._ws_lock = threading.Lock()
+        self._ws_idle = threading.Condition(self._ws_lock)
+        self._active_websockets: set[WebSocket] = set()
 
     def set_on_startup(self, callback: Callable[["App"], None]) -> None:
         """Overwrite on-startup callback."""
@@ -100,19 +136,10 @@ class App:
         """Overwrite on-shutdown callback."""
         self._on_shutdown = callback
 
-    def register(
-        self,
-        url_prefix: str | None,
-        handler: Handler,
-    ) -> None:
-        """Register a handler class (no-arg constructed) or instance.
-
-        :param url_prefix: Optional path prefix to prepend to the handler's
-            `path` template (must start with '/'; defaults to '/').
-        :param handler: `Handler` instance with a `path` template.
-        :raises ValueError: If no methods are resolvable, a method is
-            unknown, or `url_prefix` does not start with '/'.
-        """
+    def _resolve_template(
+        self, url_prefix: str | None, handler: Handler | WebSocketHandler
+    ) -> str:
+        """Validate `handler.path` and prepend `url_prefix` if provided."""
         template = getattr(handler, "path", None)
         if not template:
             raise ValueError(
@@ -130,6 +157,22 @@ class App:
                 template = f"{prefix}{template}"
             else:
                 template = f"{prefix}/{template}"
+        return template
+
+    def register(
+        self,
+        url_prefix: str | None,
+        handler: Handler,
+    ) -> None:
+        """Register a handler class (no-arg constructed) or instance.
+
+        :param url_prefix: Optional path prefix to prepend to the handler's
+            `path` template (must start with '/'; defaults to '/').
+        :param handler: `Handler` instance with a `path` template.
+        :raises ValueError: If no methods are resolvable, a method is
+            unknown, or `url_prefix` does not start with '/'.
+        """
+        template = self._resolve_template(url_prefix, handler)
 
         methods = sorted(handler.implemented_methods())
         if not methods:
@@ -139,6 +182,24 @@ class App:
 
         for method in methods:
             self._router.add(method, template, handler)
+
+    def register_ws(
+        self,
+        url_prefix: str | None,
+        handler: WebSocketHandler,
+    ) -> None:
+        """Register a WebSocket handler instance at `url_prefix` + `handler.path`.
+
+        :param url_prefix: Optional path prefix to prepend to the handler's
+            `path` template (must start with '/'; defaults to `None`).
+        :param handler: WebSocket handler instance with a `path` template.
+        :raises ValueError: If `handler.path` is missing, `url_prefix` does not
+            start with '/', the path is already registered, or
+            `allowed_origins` is malformed.
+        """
+        template = self._resolve_template(url_prefix, handler)
+        _validate_allowed_origins(handler)
+        self._ws_router.add("GET", template, handler)
 
     def serve_static(self, url_prefix: str, target: Path) -> None:
         """Serve `target` under `url_prefix` via GET/HEAD.
@@ -221,24 +282,78 @@ class App:
             property."""
             app: App = self
 
-        with _Server((host, port), BoundRequestHandler) as server:
-            self._on_startup(self)
-            self.log.info("Serving on http://%s:%d", host, port)
-            try:
-                server.serve_forever()
-            except KeyboardInterrupt:
-                self.log.warning("Shutting down (Ctrl-C again to force)")
-            finally:
+        def _on_sigterm(_signum: int, _frame: object) -> None:
+            raise KeyboardInterrupt
+
+        previous = None
+        if threading.current_thread() is threading.main_thread():
+            previous = signal.signal(signal.SIGTERM, _on_sigterm)
+
+        try:
+            with _Server((host, port), BoundRequestHandler) as server:
+                self._on_startup(self)
+                self.log.info("Serving on http://%s:%d", host, port)
                 try:
-                    server.shutdown()
+                    server.serve_forever()
                 except KeyboardInterrupt:
-                    self.log.warning("Forced shutdown")
+                    self.log.warning("Shutting down (Ctrl-C again to force)")
                 finally:
                     try:
-                        self._on_shutdown(self)
-                    # pylint: disable=broad-exception-caught
-                    except Exception:
-                        self.error_log.exception("Shutdown callback failed")
+                        self._close_active_websockets()
+                        server.shutdown()
+                    except KeyboardInterrupt:
+                        self.log.warning("Forced shutdown")
+                    finally:
+                        try:
+                            self._on_shutdown(self)
+                        # pylint: disable=broad-exception-caught
+                        except Exception:
+                            self.error_log.exception("Shutdown callback failed")
+        finally:
+            if previous is not None:
+                signal.signal(signal.SIGTERM, previous)
+
+    def _track_ws(self, ws: WebSocket) -> None:
+        with self._ws_lock:
+            self._active_websockets.add(ws)
+            count = len(self._active_websockets)
+        self.log.info(
+            "WebSocket connected %s %s (%d active)",
+            ws.client_ip,
+            ws.path,
+            count,
+        )
+
+    def _untrack_ws(self, ws: WebSocket) -> None:
+        with self._ws_lock:
+            self._active_websockets.discard(ws)
+            count = len(self._active_websockets)
+            self._ws_idle.notify_all()
+        self.log.info(
+            "WebSocket disconnected %s %s (%d active)",
+            ws.client_ip,
+            ws.path,
+            count,
+        )
+
+    def _close_active_websockets(self, timeout: float = 3.0) -> None:
+        """Close active WebSockets and wait (bounded) for their `on_close`."""
+        with self._ws_lock:
+            sockets = list(self._active_websockets)
+        for ws in sockets:
+            try:
+                ws.close(code=1001, reason="Server shutting down", force=True)
+            # pylint: disable=broad-exception-caught
+            except Exception:
+                pass
+        with self._ws_lock:
+            if not self._ws_idle.wait_for(
+                lambda: not self._active_websockets, timeout
+            ):
+                self.log.warning(
+                    "%d WebSocket(s) did not finish on_close in time",
+                    len(self._active_websockets),
+                )
 
     def _handle(self, request: Request) -> Response:
         resolution = self._router.resolve(request.path)
@@ -305,12 +420,98 @@ class _AppRequestHandler(StreamRequestHandler):
             self._send_response(error.to_response(), "GET", keep_alive=False)
             return False
 
+        upgrade_tokens = {
+            token.strip().lower()
+            for val in request.headers.get_all("Upgrade")
+            for token in val.split(",")
+        }
+        if "websocket" in upgrade_tokens:
+            self._handle_websocket_upgrade(request, remaining_body_bytes())
+            return False
+
         response = self.app.dispatch(request)
         # Drain unread body before writing so 'Connection:' is truthful.
         if keep_alive:
             keep_alive = self._discard_unread_body(remaining_body_bytes())
         sent = self._send_response(response, request.method, keep_alive)
         return keep_alive and sent
+
+    def _handle_websocket_upgrade(
+        self, request: Request, remaining_body: int
+    ) -> None:
+        """Validate an RFC 6455 upgrade request, send 101, and hand off socket."""
+        try:
+            if request.method != "GET":
+                raise HTTPError(400, "WebSocket upgrade requires GET")
+            if remaining_body > 0:
+                raise HTTPError(400, "WebSocket upgrade must not have a body")
+
+            conn_tokens = {
+                token.strip().lower()
+                for val in request.headers.get_all("Connection")
+                for token in val.split(",")
+            }
+            if "upgrade" not in conn_tokens:
+                raise HTTPError(400, "Connection header must include Upgrade")
+
+            if request.headers.get("Sec-WebSocket-Version") != "13":
+                raise HTTPError(
+                    426,
+                    "Upgrade Required",
+                    headers={"Sec-WebSocket-Version": "13"},
+                )
+
+            key = request.headers.get("Sec-WebSocket-Key", "").strip()
+            try:
+                decoded_key = base64.b64decode(key, validate=True)
+            except (binascii.Error, ValueError) as e:
+                raise HTTPError(400, "Invalid Sec-WebSocket-Key") from e
+            if len(decoded_key) != 16:
+                raise HTTPError(400, "Invalid Sec-WebSocket-Key")
+
+            resolution = self.app._ws_router.resolve(request.path)
+            request.path_params = resolution.path_params
+            handler = resolution.handlers["GET"]
+
+            accept_key = base64.b64encode(
+                hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()
+            ).decode("ascii")
+        except HTTPError as error:
+            self._send_response(error.to_response(), "GET", keep_alive=False)
+            return
+
+        # Clear HTTP read timeout so idle WebSocket connections do not drop.
+        self.connection.settimeout(None)
+        try:
+            self.connection.setsockopt(
+                socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1
+            )
+            for name, value in (
+                ("TCP_KEEPIDLE", _WS_KEEPALIVE_IDLE),
+                ("TCP_KEEPINTVL", _WS_KEEPALIVE_INTERVAL),
+                ("TCP_KEEPCNT", _WS_KEEPALIVE_COUNT),
+            ):
+                if hasattr(socket, name):
+                    self.connection.setsockopt(
+                        socket.IPPROTO_TCP, getattr(socket, name), value
+                    )
+        except OSError:
+            pass
+        ws = WebSocket(
+            request=request,
+            accept_key=accept_key,
+            rfile=self.rfile,
+            wfile=self.wfile,
+            connection=self.connection,
+            max_message_bytes=handler.max_message_bytes,
+        )
+        self.app._track_ws(ws)
+        try:
+            serve_websocket(self.app.error_log, ws, handler)
+        except HTTPError as error:
+            self._send_response(error.to_response(), "GET", keep_alive=False)
+        finally:
+            self.app._untrack_ws(ws)
 
     def _read_request(self) -> tuple[Request, bool, Callable[[], int]]:
         """Read and validate one HTTP/1.1 request.
@@ -344,7 +545,10 @@ class _AppRequestHandler(StreamRequestHandler):
             ord(c) < 0x20 or ord(c) == 0x7F for c in (target + unquote(target))
         ):
             raise HTTPError(400, "Invalid request target")
-        split = urlsplit(target)
+        try:
+            split = urlsplit(target)
+        except ValueError as e:
+            raise HTTPError(400, "Invalid request target") from e
         request = Request(
             method=method,
             path=split.path,

@@ -20,14 +20,33 @@ _MAX_CONTENT_LENGTH = 10 * 1024 * 1024
 
 
 class Handler(abc.ABC):
-    """Base class for request handlers bound to a path template.
+    """Base class for HTTP request handlers bound to a path template.
 
     Subclasses set `path` (e.g. `"/users/{user_id}"`) and override any of
     :meth:`get`, :meth:`post`, :meth:`put`, :meth:`patch`, :meth:`delete`.
-    Calling unimplemented methods yields 405-error; HEAD is served via
-    :meth:`get`. Custom constructors need to call base class constructor.
+    Unimplemented methods return `405`; `HEAD` and `OPTIONS` are handled
+    automatically. Raise :class:`HTTPError` to return an error status.
+    Custom `__init__` methods must call `super().__init__()`.
 
-    :param max_content_length: Upper limit for request body size.
+    Example::
+
+        class UserHandler(Handler):
+            path = "/users/{user_id}"
+
+            def get(self, request: Request) -> Response:
+                user = USERS.get(request.path_params["user_id"])
+                if user is None:
+                    raise HTTPError(404, "Unknown user")
+                return Response.json(user)
+
+            def put(self, request: Request) -> Response:
+                data = request.json()  # raises HTTPError(400) on invalid JSON
+                # process incoming data...
+                return Response.json(data)
+
+        app.register(None, UserHandler())
+
+    :param max_content_length: Upper limit for request body size in bytes.
     """
 
     path: str

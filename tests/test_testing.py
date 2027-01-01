@@ -1,11 +1,18 @@
 """Tests for module `webcan.testing`."""
 
+import logging
 import unittest
 
 from ..handlers import Handler
-from ..models import Request, Response
+from ..models import HTTPError, Request, Response
 from ..server import App
 from ..testing import TestClient
+from ..websockets import WebSocket, WebSocketHandler
+
+
+_LOGGER = logging.getLogger("webcan.test_testing")
+_LOGGER.addHandler(logging.NullHandler())
+_LOGGER.propagate = False
 
 
 class _Inspect(Handler):
@@ -73,3 +80,70 @@ class TestClientPathHandling(unittest.TestCase):
         """The client leaves decoding to the router (no double-unquote)."""
         response = self.client.get("/items/a%2Fb")
         self.assertEqual((response.status, response.text), (200, "a/b"))
+
+
+class _ChatSocket(WebSocketHandler):
+    path = "/ws/{room}"
+
+    def __init__(self) -> None:
+        self.closed: list[tuple[int, str]] = []
+
+    def on_connect(self, ws: WebSocket) -> None:
+        if ws.query.get("deny") == "1":
+            raise HTTPError(403, "Forbidden")
+        ws.accept()
+        ws.send_text(f"joined:{ws.path_params['room']}")
+
+    def on_message(self, ws: WebSocket, message: str | bytes) -> None:
+        if message == "crash":
+            raise RuntimeError("boom")
+        if isinstance(message, str):
+            ws.send_text(message.upper())
+        else:
+            ws.send_bytes(message)
+
+    def on_close(self, ws: WebSocket, code: int, reason: str) -> None:
+        self.closed.append((code, reason))
+
+
+class TestClientWebSocket(unittest.TestCase):
+    """Tests for synchronous, socket-free `TestClient.open_websocket`."""
+
+    def setUp(self):
+        self.handler = _ChatSocket()
+        app = App(log=_LOGGER, access_log=_LOGGER, error_log=_LOGGER)
+        app.register_ws(None, self.handler)
+        self.client = TestClient(app)
+
+    def test_websocket_lifecycle_and_messages(self):
+        """`TestClient.open_websocket` supports connect, send/receive, and close."""
+        with self.client.open_websocket("/ws/lobby") as ws:
+            self.assertEqual(ws.receive(), "joined:lobby")
+            ws.send("hello")
+            self.assertEqual(ws.receive(), "HELLO")
+            ws.send(b"\x01\x02")
+            self.assertEqual(ws.receive(), b"\x01\x02")
+        self.assertEqual(self.handler.closed, [(1000, "")])
+
+    def test_websocket_rejections_and_errors(self):
+        """Missing routes, bad origins, `on_connect` rejections, and `on_message`
+        crashes behave like the server lifecycle."""
+        with self.assertRaises(HTTPError) as ctx:
+            self.client.open_websocket("/missing")
+        self.assertEqual(ctx.exception.status, 404)
+
+        with self.assertRaises(HTTPError) as ctx:
+            self.client.open_websocket("/ws/a?deny=1")
+        self.assertEqual(ctx.exception.status, 403)
+
+        with self.assertRaises(HTTPError) as ctx:
+            self.client.open_websocket(
+                "/ws/a", headers={"Origin": "https://evil.com"}
+            )
+        self.assertEqual(ctx.exception.status, 403)
+
+        with self.client.open_websocket("/ws/a") as ws:
+            ws.receive()
+            ws.send("crash")
+            self.assertTrue(ws.closed)
+        self.assertEqual(self.handler.closed[-1], (1011, "Internal server error"))

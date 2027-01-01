@@ -95,16 +95,24 @@ class HTTPError(Exception):
 class Headers(Mapping[str, str]):
     """Case-insensitive, read-only mapping of HTTP header names to values.
 
-    :param items: Mapping or iterable of `(name, value)` pairs; latest wins.
+    :param items: Mapping or iterable of `(name, value)` pairs; latest wins
+        for single-value lookups, while :meth:`get_all` preserves all values.
     """
 
     def __init__(
         self, items: Mapping[str, str] | Iterable[tuple[str, str]] = ()
     ):
         pairs = items.items() if isinstance(items, Mapping) else items
-        self._entries: dict[str, tuple[str, str]] = {
-            name.lower(): (name, value) for name, value in pairs
-        }
+        self._entries: dict[str, tuple[str, str]] = {}
+        self._all: dict[str, list[str]] = {}
+        for name, value in pairs:
+            key = name.lower()
+            self._entries[key] = (name, value)
+            self._all.setdefault(key, []).append(value)
+
+    def get_all(self, name: str) -> list[str]:
+        """Return all values for `name` in order, or an empty list."""
+        return list(self._all.get(name.lower(), ()))
 
     def __getitem__(self, name: str) -> str:
         return self._entries[name.lower()][1]
